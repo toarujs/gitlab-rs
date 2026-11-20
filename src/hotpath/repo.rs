@@ -823,6 +823,13 @@ pub(super) fn resolve_gitaly_endpoint(state: &AppState) -> Option<(String, Strin
             state.git.gitaly_token.clone().unwrap_or_default(),
         ));
     }
+    // Without an explicit --gitaly-addr every hot-path request used to read
+    // gitlab.yml and stat the socket. Cache the file-derived endpoint once.
+    static CACHE: std::sync::OnceLock<Option<(String, String)>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(load_gitaly_endpoint_from_files).clone()
+}
+
+fn load_gitaly_endpoint_from_files() -> Option<(String, String)> {
     for path in [
         "/var/opt/gitlab/gitlab-rails/etc/gitlab.yml",
         "/opt/gitlab/embedded/service/gitlab-rails/config/gitlab.yml",
@@ -1752,6 +1759,15 @@ pub fn gitlab_url_from_yml(text: &str) -> Option<String> {
 }
 
 fn gitlab_base_url() -> String {
+    // The omnibus container does not export GITLAB_URL/EXTERNAL_URL, so the
+    // fallback below reads and parses gitlab.yml from disk. Cache it once:
+    // config is static for the lifetime of the process, and this used to run
+    // a blocking ~31 KB file read on every commits/branches request.
+    static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHE.get_or_init(load_gitlab_base_url).clone()
+}
+
+fn load_gitlab_base_url() -> String {
     for key in ["GITLAB_URL", "EXTERNAL_URL"] {
         if let Ok(url) = std::env::var(key) {
             if !url.is_empty() {

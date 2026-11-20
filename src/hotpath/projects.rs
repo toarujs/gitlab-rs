@@ -947,6 +947,13 @@ pub const GITLAB_YML_PATHS: [&str; 2] = [
 ];
 
 pub fn site_urls() -> Option<SiteUrls> {
+    // gitlab.yml is static for the process lifetime; cache the parsed result
+    // so project/user hot paths do not re-read it on every request.
+    static CACHE: std::sync::OnceLock<Option<SiteUrls>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(load_site_urls).clone()
+}
+
+fn load_site_urls() -> Option<SiteUrls> {
     for path in GITLAB_YML_PATHS {
         if let Ok(text) = std::fs::read_to_string(path) {
             if let Some(urls) = SiteUrls::from_yml(&text) {
