@@ -566,35 +566,30 @@ async fn accelerate_inner(state: &AppState, req: &super::CapturedRequest) -> Acc
         RepoRead::Commit(c) => c.project_id.as_str(),
         RepoRead::Branches(b) => b.project_id.as_str(),
     };
-    let project = match load_project(database_url, project_id).await {
-        Ok(Some(p)) => p,
+    let (project, membership) = match load_project(database_url, project_id, identity.user_id).await {
+        Ok(Some((project, membership))) => {
+            if acl::repository_disabled(project.repository_access_level) {
+                return not_found_hit();
+            }
+            let access = if identity.admin {
+                Some(acl::ACCESS_OWNER)
+            } else {
+                membership
+            };
+            if !acl::can_read_code_for(
+                project.visibility_level,
+                project.repository_access_level,
+                access,
+                identity.logged_in(),
+                identity.external,
+            ) {
+                return not_found_hit();
+            }
+            (project, membership)
+        }
         Ok(None) => return not_found_hit(),
         Err(e) => return record_error(state, template, &format!("postgres: {e}")),
     };
-    if acl::repository_disabled(project.repository_access_level) {
-        return not_found_hit();
-    }
-    let membership = match identity.user_id {
-        Some(user_id) => match load_access_level(database_url, user_id, project.id).await {
-            Ok(level) => level,
-            Err(e) => return record_error(state, template, &format!("postgres acl: {e}")),
-        },
-        None => None,
-    };
-    let access = if identity.admin {
-        Some(acl::ACCESS_OWNER)
-    } else {
-        membership
-    };
-    if !acl::can_read_code_for(
-        project.visibility_level,
-        project.repository_access_level,
-        access,
-        identity.logged_in(),
-        identity.external,
-    ) {
-        return not_found_hit();
-    }
 
     match parsed {
         RepoRead::Tree(tree) => fetch_tree(state, &project, tree).await,
@@ -691,7 +686,11 @@ fn pg_err(e: tokio_postgres::Error) -> String {
     }
 }
 
-async fn load_project(connstr: &str, project_id: &str) -> Result<Option<ProjectRow>, String> {
+async fn load_project(
+    connstr: &str,
+    project_id: &str,
+    user_id: Option<i64>,
+) -> Result<Option<(ProjectRow, Option<i32>)>, String> {
     let client = pg_client(connstr).await?;
     let row = if project_id.bytes().all(|b| b.is_ascii_digit()) {
         let id = project_id.parse::<i64>().map_err(|e| e.to_string())?;
@@ -699,13 +698,16 @@ async fn load_project(connstr: &str, project_id: &str) -> Result<Option<ProjectR
             .query_opt(
                 "SELECT p.id, p.visibility_level,
                         COALESCE(p.repository_storage, 'default') AS repository_storage,
-                        pr.disk_path, r.path AS full_path, pf.repository_access_level
+                        pr.disk_path, r.path AS full_path, pf.repository_access_level,
+                        pa.access_level
                  FROM projects p
                  LEFT JOIN project_repositories pr ON pr.project_id = p.id
                  LEFT JOIN routes r ON r.source_id = p.id AND r.source_type = 'Project'
                  LEFT JOIN project_features pf ON pf.project_id = p.id
+                 LEFT JOIN project_authorizations pa
+                   ON pa.project_id = p.id AND pa.user_id = $2
                  WHERE p.id = $1",
-                &[&id],
+                &[&id, &user_id],
             )
             .await
             .map_err(pg_err)?
@@ -714,18 +716,24 @@ async fn load_project(connstr: &str, project_id: &str) -> Result<Option<ProjectR
             .query_opt(
                 "SELECT p.id, p.visibility_level,
                         COALESCE(p.repository_storage, 'default') AS repository_storage,
-                        pr.disk_path, r.path AS full_path, pf.repository_access_level
+                        pr.disk_path, r.path AS full_path, pf.repository_access_level,
+                        pa.access_level
                  FROM projects p
                  JOIN routes r ON r.source_id = p.id AND r.source_type = 'Project'
                  LEFT JOIN project_repositories pr ON pr.project_id = p.id
                  LEFT JOIN project_features pf ON pf.project_id = p.id
+                 LEFT JOIN project_authorizations pa
+                   ON pa.project_id = p.id AND pa.user_id = $2
                  WHERE lower(r.path) = lower($1)",
-                &[&project_id],
+                &[&project_id, &user_id],
             )
             .await
             .map_err(pg_err)?
     };
-    Ok(row.map(|row| project_from_row(&row)))
+    Ok(row.map(|row| {
+        let membership = pg_opt_i32(&row, 6);
+        (project_from_row(&row), membership)
+    }))
 }
 
 fn pg_i64(row: &tokio_postgres::Row, idx: usize) -> i64 {
@@ -779,24 +787,6 @@ fn project_from_row(row: &tokio_postgres::Row) -> ProjectRow {
         default_branch: String::new(),
         repository_access_level: pg_opt_i32(row, 5),
     }
-}
-
-async fn load_access_level(
-    connstr: &str,
-    user_id: i64,
-    project_id: i64,
-) -> Result<Option<i32>, String> {
-    let client = pg_client(connstr).await?;
-    let row = client
-        .query_opt(
-            "SELECT access_level FROM project_authorizations
-             WHERE user_id = $1 AND project_id = $2
-             LIMIT 1",
-            &[&user_id, &project_id],
-        )
-        .await
-        .map_err(pg_err)?;
-    Ok(row.map(|r| pg_i32(&r, 0)))
 }
 
 pub(super) fn gitaly_relative_path(disk_path: &str) -> String {
