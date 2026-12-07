@@ -10,9 +10,11 @@ use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use url::Url;
@@ -333,7 +335,7 @@ pub async fn proxy_handler(
 
             if content_type.contains("text/html") {
                 let new_response =
-                    crate::html_injection::inject_into_response(response).await;
+                    crate::html_injection::inject_into_response(&path_str, response).await;
                 tracing::info!(
                     method = %method_str,
                     path = %path_str,
@@ -1180,6 +1182,44 @@ fn is_octet_stream(headers: &HeaderMap) -> bool {
 
 const GIT_UPLOAD_PACK_REQUEST_MAX: usize = 16 * 1024 * 1024;
 
+/// Decode a git smart-HTTP request body according to its `Content-Encoding`.
+///
+/// Git transparently gzip-compresses large upload-pack request bodies (large
+/// `want`/`have` lists, e.g. CI fetching repos with thousands of commits). The
+/// body must be decompressed before it is handed to Gitaly's `upload-pack`,
+/// otherwise the pack process receives gzip magic bytes and aborts with
+/// `bad line length character` / `exit status 128`.
+fn decode_git_request_body(
+    headers: &HeaderMap,
+    bytes: Bytes,
+) -> Result<Bytes, StatusCode> {
+    let encoding = headers
+        .get("content-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        return Ok(bytes);
+    }
+    if encoding.eq_ignore_ascii_case("gzip") {
+        use std::io::Read;
+        let decoder = flate2::read::GzDecoder::new(&bytes[..]);
+        let mut decompressed = Vec::new();
+        decoder
+            .take(GIT_UPLOAD_PACK_REQUEST_MAX as u64 + 1)
+            .read_to_end(&mut decompressed)
+            .map_err(|e| {
+                tracing::error!("git request body gzip decode failed: {}", e);
+                StatusCode::BAD_REQUEST
+            })?;
+        if decompressed.len() > GIT_UPLOAD_PACK_REQUEST_MAX {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        return Ok(Bytes::from(decompressed));
+    }
+    tracing::warn!("unsupported git request content-encoding: {}", encoding);
+    Err(StatusCode::BAD_REQUEST)
+}
+
 fn git_status_error(
     status: StatusCode,
     class: &'static str,
@@ -1282,7 +1322,8 @@ async fn handle_git_smart_http(
                 bytes.len(),
             ));
         }
-        (bytes, None)
+        let decoded = decode_git_request_body(&headers, bytes)?;
+        (decoded, None)
     } else {
         (Bytes::new(), None)
     };
@@ -1377,7 +1418,11 @@ async fn git_pre_authorize_unix(
         let name = key.as_str();
         if matches!(
             name,
-            "host" | "content-length" | "transfer-encoding" | "connection"
+            "host"
+                | "content-length"
+                | "content-encoding"
+                | "transfer-encoding"
+                | "connection"
         ) {
             continue;
         }
@@ -1465,6 +1510,7 @@ async fn git_pre_authorize_tcp(
     let mut filtered = forwardheaders::forward_request_headers(headers, &state.proxy.backend_url);
     filtered.insert("X-Forwarded-Proto", HeaderValue::from_static("https"));
     filtered.remove("content-length");
+    filtered.remove("content-encoding");
     for (key, value) in filtered.iter() {
         request = request.header(key.as_str(), value.to_str().unwrap_or(""));
     }
@@ -1503,6 +1549,18 @@ fn git_protocol_response(path: &str, query: &str, body: Bytes) -> Result<Respons
     Ok((StatusCode::OK, headers, body).into_response())
 }
 
+fn git_protocol_stream_response(
+    path: &str,
+    query: &str,
+    stream: ReceiverStream<Result<Bytes, io::Error>>,
+) -> Result<Response, StatusCode> {
+    let content_type = git_content_type(path, query);
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", content_type.parse().unwrap());
+    headers.insert("cache-control", "no-cache".parse().unwrap());
+    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
+}
+
 fn git_content_type(path: &str, query: &str) -> &'static str {
     if path.ends_with("/info/refs") {
         if query.contains("git-receive-pack") {
@@ -1533,21 +1591,18 @@ async fn serve_git_from_gitaly(
 
     if path.ends_with("/info/refs") {
         let result = if query.contains("git-receive-pack") {
-            client.info_refs_receive_pack(&repo).await
+            client.info_refs_receive_pack_stream(&repo).await
         } else {
-            client.info_refs_upload_pack(&repo).await
+            client.info_refs_upload_pack_stream(&repo).await
         };
         match result {
-            Ok(refs_data) => git_protocol_response(path, query, Bytes::from(refs_data)),
+            Ok(refs_stream) => git_protocol_stream_response(path, query, refs_stream),
             Err(e) => {
                 Err(git_status_error(StatusCode::BAD_GATEWAY, "gitaly_info_refs", path, e))
             }
         }
     } else if path.ends_with("/git-upload-pack") {
-        match client
-            .post_upload_pack_with_sidechannel(&repo, pack_body)
-            .await
-        {
+        match client.post_upload_pack_with_sidechannel(&repo, pack_body).await {
             Ok(pack_stream) => {
                 let mut headers = HeaderMap::new();
                 headers.insert("content-type", git_content_type(path, query).parse().unwrap());
@@ -1724,14 +1779,13 @@ async fn proxy_via_gitaly(
         };
 
         let result = if service == "git-upload-pack" {
-            client.info_refs_upload_pack(&repo).await
+            client.info_refs_upload_pack_stream(&repo).await
         } else {
-            client.info_refs_receive_pack(&repo).await
+            client.info_refs_receive_pack_stream(&repo).await
         };
 
         match result {
-            Ok(refs_data) => {
-                let advertisement = format_pkt_line_advertisement(service, &refs_data);
+            Ok(refs_stream) => {
                 let content_type = if service == "git-upload-pack" {
                     "application/x-git-upload-pack-advertisement"
                 } else {
@@ -1740,7 +1794,7 @@ async fn proxy_via_gitaly(
                 let mut response_headers = HeaderMap::new();
                 response_headers.insert("content-type", content_type.parse().unwrap());
                 response_headers.insert("cache-control", "no-cache".parse().unwrap());
-                Ok((StatusCode::OK, response_headers, advertisement).into_response())
+                Ok((StatusCode::OK, response_headers, Body::from_stream(refs_stream)).into_response())
             }
             Err(e) => {
                 tracing::error!("Gitaly info_refs failed: {}", e);
@@ -1758,8 +1812,14 @@ async fn proxy_via_gitaly(
             .await;
 
         tracing::info!("git-upload-pack: body_bytes len={}", body_bytes.len());
+        if body_bytes.len() > GIT_UPLOAD_PACK_REQUEST_MAX {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
 
-        match client.post_upload_pack_with_sidechannel(&repo, body_bytes).await {
+        let body_bytes = decode_git_request_body(&headers, Bytes::from(body_bytes))?;
+        tracing::info!("git-upload-pack: decoded body len={}", body_bytes.len());
+
+        match client.post_upload_pack_with_sidechannel(&repo, body_bytes.to_vec()).await {
             Ok(pack_stream) => {
                 let mut response_headers = HeaderMap::new();
                 response_headers.insert(
@@ -1891,6 +1951,7 @@ fn resolve_actual_repo_path(url_path: &str) -> String {
 
 /// Format git pkt-line advertisement response for info/refs
 /// Gitaly's InfoRefsResponse already includes the full pkt-line formatted data.
+#[allow(dead_code)]
 fn format_pkt_line_advertisement(_service: &str, refs_data: &[u8]) -> Vec<u8> {
     // Gitaly already returns properly formatted pkt-line data including the
     // "# service=..." header and flush-pkt separator.
@@ -1900,6 +1961,83 @@ fn format_pkt_line_advertisement(_service: &str, refs_data: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn encoding_headers(value: &'static str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-encoding", HeaderValue::from_static(value));
+        headers
+    }
+
+    #[test]
+    fn test_decode_git_body_without_encoding_passes_through() {
+        let body = Bytes::from_static(b"0032want 0000000000000000000000000000000000000000\n");
+        let decoded = decode_git_request_body(&HeaderMap::new(), body.clone()).unwrap();
+        assert_eq!(decoded, body);
+    }
+
+    #[test]
+    fn test_decode_git_body_identity_passes_through() {
+        let body = Bytes::from_static(b"hello upload-pack");
+        let decoded =
+            decode_git_request_body(&encoding_headers("identity"), body.clone()).unwrap();
+        assert_eq!(decoded, body);
+    }
+
+    #[test]
+    fn test_decode_git_body_gzip_roundtrip() {
+        let raw = b"0032want 0000000000000000000000000000000000000000\n0000".repeat(2000);
+        let decoded =
+            decode_git_request_body(&encoding_headers("gzip"), Bytes::from(gzip(&raw))).unwrap();
+        assert_eq!(&decoded[..], &raw[..]);
+    }
+
+    #[test]
+    fn test_decode_git_body_gzip_case_insensitive() {
+        let raw = b"0032want deadbeef\n0000";
+        let decoded =
+            decode_git_request_body(&encoding_headers("GZIP"), Bytes::from(gzip(raw))).unwrap();
+        assert_eq!(&decoded[..], raw);
+    }
+
+    #[test]
+    fn test_decode_git_body_corrupt_gzip_is_bad_request() {
+        let err = decode_git_request_body(
+            &encoding_headers("gzip"),
+            Bytes::from_static(b"not a gzip stream"),
+        )
+        .unwrap_err();
+        assert_eq!(err, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_decode_git_body_unsupported_encoding_is_bad_request() {
+        let err = decode_git_request_body(
+            &encoding_headers("br"),
+            Bytes::from_static(b"whatever"),
+        )
+        .unwrap_err();
+        assert_eq!(err, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_decode_git_body_gzip_over_limit_is_payload_too_large() {
+        let raw = vec![0u8; GIT_UPLOAD_PACK_REQUEST_MAX + 1];
+        let err = decode_git_request_body(
+            &encoding_headers("gzip"),
+            Bytes::from(gzip(&raw)),
+        )
+        .unwrap_err();
+        assert_eq!(err, StatusCode::PAYLOAD_TOO_LARGE);
+    }
 
     #[test]
     fn test_connection_pool_default() {

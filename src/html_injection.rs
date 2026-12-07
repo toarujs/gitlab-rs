@@ -1,6 +1,8 @@
 use axum::body::Body;
 use axum::response::Response;
 use http_body_util::BodyExt;
+use regex::Regex;
+use std::sync::OnceLock;
 
 pub const LANG_SWITCHER_CSS: &str = r#"
 #lang-switcher{position:fixed;bottom:20px;right:20px;z-index:2147483646;pointer-events:auto;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
@@ -205,7 +207,84 @@ fn strip_official_update_endpoints(html: &str) -> String {
         .replace("https://version.gitlab.cn", "about:blank")
 }
 
-pub async fn inject_into_response(response: Response) -> Response {
+fn link_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<link\b[^>]*>").unwrap())
+}
+
+fn script_tag_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?s)<script\b[^>]*>").unwrap())
+}
+
+/// Frontend byte/priority tuning for HTML `<head>` resources:
+/// - drop `rel=preload as=font` hints for unused italic variants (hundreds of KB
+///   that otherwise compete for bandwidth on slow links)
+/// - raise priority of the main webpack runtime/chunk, lower analytics
+pub fn optimize_resources(html: &str) -> String {
+    let without_italic = link_tag_re().replace_all(html, |caps: &regex::Captures<'_>| {
+        let tag = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+        if tag.contains("as=\"font\"") && tag.contains("-Italic-") {
+            String::new()
+        } else {
+            tag.to_string()
+        }
+    });
+
+    script_tag_re()
+        .replace_all(without_italic.as_ref(), |caps: &regex::Captures<'_>| {
+            let tag = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            if tag.contains("fetchpriority") {
+                return tag.to_string();
+            }
+            if tag.contains("webpack/main.") || tag.contains("webpack/runtime.") {
+                tag.replacen("<script", "<script fetchpriority=\"high\"", 1)
+            } else if tag.contains("webpack/tracker.") {
+                tag.replacen("<script", "<script fetchpriority=\"low\"", 1)
+            } else {
+                tag.to_string()
+            }
+        })
+        .to_string()
+}
+
+/// Chunks that are present in the login page HTML but irrelevant to the
+/// sign-in/sign-up form (authenticated super sidebar, search, dashboard, admin,
+/// analytics). Lowering their fetch priority frees bandwidth so the critical
+/// `main`/session chunks arrive first on slow links.
+const LOGIN_LOWVALUE_PATTERNS: &[&str] = &[
+    "webpack/super_sidebar",
+    "pages.search",
+    "pages.dashboard",
+    "pages.admin.deploy_keys",
+    "pages.admin.groups",
+    "pages.admin.projects",
+    "webpack/tracker",
+    "performance_bar",
+    "webpack/analytics",
+];
+
+pub fn is_login_page(path: &str) -> bool {
+    let p = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    p.ends_with("/users/sign_in") || p.ends_with("/users/sign_up")
+}
+
+pub fn deprioritize_login_lowvalue(html: &str) -> String {
+    script_tag_re()
+        .replace_all(html, |caps: &regex::Captures<'_>| {
+            let tag = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            if !tag.contains("fetchpriority")
+                && LOGIN_LOWVALUE_PATTERNS.iter().any(|p| tag.contains(p))
+            {
+                tag.replacen("<script", "<script fetchpriority=\"low\"", 1)
+            } else {
+                tag.to_string()
+            }
+        })
+        .to_string()
+}
+
+pub async fn inject_into_response(path: &str, response: Response) -> Response {
     let (parts, body) = response.into_parts();
     let content_type = parts.headers
         .get("content-type")
@@ -234,6 +313,12 @@ pub async fn inject_into_response(response: Response) -> Response {
 
     let injected = inject_mobile_html(html_str);
     let injected = inject_lang_data(&injected);
+    let injected = optimize_resources(&injected);
+    let injected = if is_login_page(path) {
+        deprioritize_login_lowvalue(&injected)
+    } else {
+        injected
+    };
 
     let mut new_parts = parts;
     let new_len = injected.len();
@@ -244,12 +329,12 @@ pub async fn inject_into_response(response: Response) -> Response {
     new_parts.headers.remove("content-encoding");
     new_parts.headers.remove("transfer-encoding");
 
-    // Add Link headers for critical resource preloading
-    let link_headers = [
-        "</-/mobile.css>; rel=preload; as=style",
-        "</assets/application.css>; rel=preload; as=style",
-    ].join(", ");
-    new_parts.headers.insert("link", link_headers.parse().unwrap());
+    // Preload only the styled mobile sheet; the previous `/assets/application.css`
+    // hint pointed at a non-hashed path that 404s and wasted a request slot.
+    new_parts.headers.insert(
+        "link",
+        "</-/mobile.css>; rel=preload; as=style".parse().unwrap(),
+    );
 
     Response::from_parts(new_parts, Body::from(injected))
 }
@@ -440,5 +525,48 @@ mod tests {
         let result = inject_mobile_html(html);
         assert!(result.contains("&quot;"));
         assert!(result.contains("位指派人"));
+    }
+
+    #[test]
+    fn test_optimize_drops_italic_font_preload() {
+        let html = r#"<head><link as="font" crossorigin="" href="/assets/gitlab-sans/GitLabSans-Italic-abc.woff2" rel="preload"><link as="font" crossorigin="" href="/assets/gitlab-sans/GitLabSans-abc.woff2" rel="preload"></head>"#;
+        let out = optimize_resources(html);
+        assert!(!out.contains("Italic"));
+        assert!(out.contains("GitLabSans-abc.woff2"));
+    }
+
+    #[test]
+    fn test_optimize_sets_fetchpriority() {
+        let html = r#"<script src="/assets/webpack/runtime.1.bundle.js" defer="defer"></script><script src="/assets/webpack/main.2.chunk.js" defer="defer"></script><script src="/assets/webpack/tracker.3.chunk.js" defer="defer"></script><script src="/assets/other.js"></script>"#;
+        let out = optimize_resources(html);
+        assert!(out.contains(r#"<script fetchpriority="high" src="/assets/webpack/runtime"#));
+        assert!(out.contains(r#"<script fetchpriority="high" src="/assets/webpack/main"#));
+        assert!(out.contains(r#"<script fetchpriority="low" src="/assets/webpack/tracker"#));
+        assert!(out.contains(r#"<script src="/assets/other.js""#));
+    }
+
+    #[test]
+    fn test_optimize_does_not_duplicate_fetchpriority() {
+        let html = r#"<script fetchpriority="high" src="/assets/webpack/main.a.chunk.js"></script>"#;
+        let out = optimize_resources(html);
+        assert_eq!(out.matches("fetchpriority").count(), 1);
+    }
+
+    #[test]
+    fn test_is_login_page() {
+        assert!(is_login_page("/users/sign_in"));
+        assert!(is_login_page("/users/sign_in?foo=1"));
+        assert!(is_login_page("/users/sign_up/"));
+        assert!(!is_login_page("/dashboard"));
+        assert!(!is_login_page("/users/sign_in_other"));
+    }
+
+    #[test]
+    fn test_deprioritize_login_lowvalue() {
+        let html = r#"<script src="/assets/webpack/super_sidebar.abc.chunk.js" defer="defer"></script><script src="/assets/webpack/main.def.chunk.js" defer="defer"></script><script src="/assets/webpack/commons-pages.registrations.new-pages.sessions.new.ghi.chunk.js" defer="defer"></script>"#;
+        let out = deprioritize_login_lowvalue(html);
+        assert!(out.contains(r#"<script fetchpriority="low" src="/assets/webpack/super_sidebar"#));
+        assert!(out.contains(r#"<script src="/assets/webpack/main.def.chunk.js""#));
+        assert!(out.contains(r#"<script src="/assets/webpack/commons-pages.registrations.new-pages.sessions.new"#));
     }
 }

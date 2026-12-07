@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use axum::{
+    body::Body,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -147,9 +148,14 @@ pub async fn git_archive_inject(
             .unwrap_or_else(|| "archive".to_string()),
     };
 
+    let archive_path = params
+        .archive_path
+        .as_deref()
+        .filter(|p| is_safe_cache_path(p));
+
     // Serve the cached archive when Rails handed us a path and caching is enabled.
     if !params.disable_cache.unwrap_or(false) {
-        if let Some(path) = params.archive_path.as_deref() {
+        if let Some(path) = archive_path {
             match tokio::fs::read(path).await {
                 Ok(data) => {
                     tracing::info!(
@@ -176,7 +182,7 @@ pub async fn git_archive_inject(
 
         // Best-effort cache write so repeat downloads skip Gitaly.
         if !params.disable_cache.unwrap_or(false) {
-            if let Some(path) = params.archive_path.as_deref() {
+            if let Some(path) = archive_path {
                 if let Some(parent) = std::path::Path::new(path).parent() {
                     let _ = tokio::fs::create_dir_all(parent).await;
                 }
@@ -408,15 +414,17 @@ pub async fn git_blob_inject(
         let (mut client, repo) = connect_gitaly(server, &repository).await?;
         let oid = blob_oid(&params);
         let limit = blob_limit(&params);
-        let data = client.get_blob(&repo, oid, limit).await.map_err(|e| {
+        let (head, stream) = client.get_blob_stream(&repo, oid, limit).await.map_err(|e| {
             tracing::error!("Gitaly get_blob failed: {}", e);
             StatusCode::BAD_GATEWAY
         })?;
         let mut response_headers = HeaderMap::new();
         response_headers
-            .insert("content-type", sniff_content_type(&data).parse().unwrap());
-        response_headers.insert("content-length", data.len().to_string().parse().unwrap());
-        return Ok((StatusCode::OK, response_headers, data).into_response());
+            .insert("content-type", sniff_content_type(&head.first_data).parse().unwrap());
+        if limit < 0 && head.size > 0 {
+            response_headers.insert("content-length", head.size.to_string().parse().unwrap());
+        }
+        return Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response());
     }
 
     // Fallback: local filesystem
@@ -528,13 +536,13 @@ pub async fn git_diff_inject(
         let (mut client, repo) = connect_gitaly(server, repository).await?;
         let from = params.sha_from.as_deref().unwrap_or("");
         let to = params.sha_to.as_deref().unwrap_or("");
-        let data = client.raw_diff(&repo, from, to).await.map_err(|e| {
+        let stream = client.raw_diff_stream(&repo, from, to).await.map_err(|e| {
             tracing::error!("Gitaly raw_diff failed: {}", e);
             StatusCode::BAD_GATEWAY
         })?;
         let mut response_headers = HeaderMap::new();
         response_headers.insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
-        return Ok((StatusCode::OK, response_headers, data).into_response());
+        return Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response());
     }
 
     // Fallback: local filesystem
@@ -584,7 +592,7 @@ pub async fn git_snapshot_inject(
     if let (Some(server), Some(repository)) = (&params.gitaly_server, &params.gitaly_repository) {
         let (mut client, repo) = connect_gitaly(server, repository).await?;
         let commit_id = params.commit_id.as_deref().unwrap_or("HEAD");
-        let data = client.get_snapshot(&repo, commit_id).await.map_err(|e| {
+        let stream = client.get_snapshot_stream(&repo, commit_id).await.map_err(|e| {
             tracing::error!("Gitaly get_snapshot failed: {}", e);
             StatusCode::BAD_GATEWAY
         })?;
@@ -596,7 +604,7 @@ pub async fn git_snapshot_inject(
         );
         response_headers.insert("content-transfer-encoding", "binary".parse().unwrap());
         response_headers.insert("cache-control", "private".parse().unwrap());
-        return Ok((StatusCode::OK, response_headers, data).into_response());
+        return Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response());
     }
 
     // Fallback: local filesystem
@@ -659,13 +667,13 @@ pub async fn git_patch_inject(
         let (mut client, repo) = connect_gitaly(server, repository).await?;
         let from = params.sha_from.as_deref().unwrap_or("");
         let to = params.sha_to.as_deref().unwrap_or("");
-        let data = client.raw_patch(&repo, from, to).await.map_err(|e| {
+        let stream = client.raw_patch_stream(&repo, from, to).await.map_err(|e| {
             tracing::error!("Gitaly raw_patch failed: {}", e);
             StatusCode::BAD_GATEWAY
         })?;
         let mut response_headers = HeaderMap::new();
         response_headers.insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
-        return Ok((StatusCode::OK, response_headers, data).into_response());
+        return Ok((StatusCode::OK, response_headers, Body::from_stream(stream)).into_response());
     }
 
     // Fallback
@@ -676,22 +684,53 @@ pub async fn git_patch_inject(
 
 // ── Helpers ──
 
+/// Git storage root that archive generation is allowed to read from.
+const GIT_DATA_ROOT: &str = "/var/opt/gitlab/git-data/repositories";
+
+/// Reject archive cache paths that could escape via `.`/`..` traversal. The path
+/// is supplied by Rails; this is a defense-in-depth guard against a malformed or
+/// attacker-influenced value.
+fn is_safe_cache_path(path: &str) -> bool {
+    use std::path::Component;
+    let p = std::path::Path::new(path);
+    p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
+/// Canonicalize a candidate repo path and only accept it when it resolves inside
+/// the git storage root, so a `..`/symlink cannot reach unrelated files.
+fn canonical_repo_path(candidate: &std::path::Path) -> Option<PathBuf> {
+    if !candidate.exists() {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(candidate).ok()?;
+    let root = std::fs::canonicalize(GIT_DATA_ROOT).ok()?;
+    if canonical.starts_with(&root) {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
 fn resolve_local_repo_path(
     params_repo_path: &Option<String>,
     gitaly_repo: &Option<GitalyRepositoryParams>,
 ) -> Result<PathBuf, StatusCode> {
     if let Some(path) = params_repo_path {
-        let repo_path = PathBuf::from(path);
-        if repo_path.exists() {
-            return Ok(repo_path);
+        if let Some(canonical) = canonical_repo_path(&PathBuf::from(path)) {
+            return Ok(canonical);
         }
+        tracing::warn!("git-archive: repo_path refused outside git-data root: {}", path);
     }
     if let Some(repo) = gitaly_repo {
         if let Some(relative) = &repo.relative_path {
-            let default_path = format!("/var/opt/gitlab/git-data/repositories/{}", relative);
-            let repo_path = PathBuf::from(&default_path);
-            if repo_path.exists() {
-                return Ok(repo_path);
+            if relative.split('/').any(|seg| seg == ".." || seg == ".") {
+                return Err(StatusCode::NOT_FOUND);
+            }
+            let candidate = PathBuf::from(format!("{GIT_DATA_ROOT}/{}", relative));
+            if let Some(canonical) = canonical_repo_path(&candidate) {
+                return Ok(canonical);
             }
         }
     }
@@ -769,5 +808,17 @@ mod tests {
         let params: GitDiffParams = serde_json::from_str(json).unwrap();
         assert!(params.gitaly_server.is_some());
         assert!(params.raw_diff_request.is_some());
+    }
+
+    #[test]
+    fn cache_path_rejects_traversal() {
+        assert!(is_safe_cache_path(
+            "/var/opt/gitlab/gitlab-rails/shared/cache/archive.tar.gz"
+        ));
+        assert!(!is_safe_cache_path("relative/archive.tar.gz"));
+        assert!(!is_safe_cache_path("/var/opt/gitlab/../../etc/passwd"));
+        // `.` components are normalized away by `Path::components`, so a mid-path
+        // `.` stays inside the same directory and is allowed.
+        assert!(is_safe_cache_path("/var/opt/gitlab/./cache"));
     }
 }

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 use axum::{
+    body::Body,
     extract::Request,
     http::StatusCode,
     middleware::Next,
@@ -77,27 +78,93 @@ pub async fn body_limit_middleware(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Track actual body size for chunked transfer
-    if has_transfer_encoding {
+    let path = request.uri().path().to_string();
+    let max_bytes = max_body_bytes(&path);
+
+    // Reject known-too-large bodies up front when the client declared a length.
+    if let Some(size) = content_length {
+        if size > max_bytes {
+            tracing::warn!("Request body too large: {} bytes, path: {}", size, path);
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+    }
+
+    // For a streaming body (chunked transfer or an undeclared length on a
+    // body-carrying method) enforce the cap on the actual bytes read, otherwise
+    // a client could bypass the Content-Length check by using
+    // `Transfer-Encoding: chunked`. Read-only methods are left untouched so the
+    // common GET path pays no wrapper cost.
+    let method = request.method().clone();
+    let carries_body = matches!(
+        method,
+        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
+    );
+    if has_transfer_encoding || (content_length.is_none() && carries_body) {
+        let (parts, body) = request.into_parts();
+        let limited = http_body_util::Limited::new(body, max_bytes as usize);
+        let request = Request::from_parts(parts, Body::new(limited));
         return Ok(next.run(request).await);
     }
 
-    let size = content_length.unwrap_or(0);
-    let path = request.uri().path();
-    let max_bytes: u64 = if path.contains("/gitlab-lfs/objects/") {
-        5 * 1024 * 1024 * 1024
-    } else {
-        512 * 1024 * 1024
-    };
+    Ok(next.run(request).await)
+}
 
-    if size > max_bytes {
-        tracing::warn!(
-            "Request body too large: {} bytes, path: {}",
-            size,
-            path
-        );
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+/// Per-path request body ceiling. Large streaming uploads (git push, LFS,
+/// generic uploads, imports, CI artifacts/packages, terraform state, telemetry)
+/// keep a high ceiling; everything else is capped lower so a streamed body on a
+/// normal endpoint cannot grow without bound.
+fn max_body_bytes(path: &str) -> u64 {
+    const LARGE: u64 = 5 * 1024 * 1024 * 1024;
+    const DEFAULT: u64 = 512 * 1024 * 1024;
+    if path.contains("/gitlab-lfs/objects/")
+        || path.contains("/lfs/objects/")
+        || path.starts_with("/git/")
+        || path.ends_with("/git-receive-pack")
+        || path.starts_with("/uploads/")
+        || path.starts_with("/import/")
+        || path.contains("/artifacts")
+        || path.contains("/packages/")
+        || path.contains("/terraform/state/")
+        || path.contains("/observability/")
+    {
+        LARGE
+    } else {
+        DEFAULT
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_upload_routes_get_high_ceiling() {
+        let large = 5 * 1024 * 1024 * 1024;
+        for path in [
+            "/api/v4/projects/1/lfs/objects/abc123",
+            "/group/repo.git/git-receive-pack",
+            "/git/clone/repo",
+            "/uploads/foo",
+            "/import/gitlab_project",
+            "/api/v4/jobs/7/artifacts",
+            "/api/v4/projects/1/packages/maven/com/x/1.0/x.jar",
+            "/api/v4/projects/1/terraform/state/prod",
+            "/api/v4/projects/1/observability/v1/traces",
+        ] {
+            assert_eq!(max_body_bytes(path), large, "path {path}");
+        }
     }
 
-    Ok(next.run(request).await)
+    #[test]
+    fn ordinary_routes_get_default_ceiling() {
+        let default = 512 * 1024 * 1024;
+        for path in [
+            "/api/v4/projects/1/issues",
+            "/api/graphql",
+            "/users/sign_in",
+            "/api/v4/projects/1/repository/commits",
+        ] {
+            assert_eq!(max_body_bytes(path), default, "path {path}");
+        }
+    }
 }

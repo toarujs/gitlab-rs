@@ -1,0 +1,68 @@
+# Standalone Rust Workhorse front proxy image.
+#
+# Extracted from the monolithic GitLab image so the Rust binary can be updated
+# independently (and the front tier scaled horizontally). The heavy, rarely
+# changing static asset tree is copied into an early layer; the small Rust
+# binary is copied last so a Rust-only rebuild only pushes a ~40MB delta instead
+# of rebuilding/pushing the whole omnibus image.
+#
+# This file intentionally ships without a compose/orchestration change; wiring
+# (auth-backend / gitaly-addr / shared secret) is applied at deploy time.
+
+ARG GITLAB_CE_VERSION=19.3.6-ce.0
+
+# --- Static assets come from the aligned CE base (stable, cache-friendly) ----
+FROM gitlab/gitlab-ce:${GITLAB_CE_VERSION} AS assets
+
+# --- Minimal runtime -------------------------------------------------------
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        tzdata \
+        libjemalloc2 \
+    && rm -rf /var/lib/apt/lists/*
+
+# 1) Big, static asset tree first: this layer is cached across Rust rebuilds.
+COPY --from=assets /opt/gitlab/embedded/service/gitlab-rails/public /app/public
+
+# 2) Small, frequently changing Rust binary last: only this layer changes when
+#    the workhorse code is rebuilt.
+COPY gitlab-workhorse-rs /opt/gitlab/embedded/bin/gitlab-workhorse
+RUN chmod 0755 /opt/gitlab/embedded/bin/gitlab-workhorse
+
+# Map environment variables onto the workhorse CLI so the same image can front
+# either a unix-socket Puma (PUMA_AUTH_SOCKET) or a TCP Puma (PUMA_AUTH_BACKEND),
+# and talk to a local or remote Gitaly (GITALY_ADDR / GITALY_TOKEN).
+RUN printf '%s\n' \
+    '#!/bin/sh' \
+    'set -e' \
+    'args="--listen-addr ${WORKHORSE_LISTEN_ADDR:-0.0.0.0:80}"' \
+    'args="$args --listen-network ${WORKHORSE_LISTEN_NETWORK:-tcp}"' \
+    'args="$args --secret-path ${WORKHORSE_SECRET_PATH:-/opt/gitlab/embedded/service/gitlab-rails/.gitlab_workhorse_secret}"' \
+    'args="$args --document-root ${WORKHORSE_DOCUMENT_ROOT:-/app/public}"' \
+    'args="$args --log-format ${WORKHORSE_LOG_FORMAT:-json}"' \
+    '[ -n "$PUMA_AUTH_SOCKET" ] && args="$args --auth-socket $PUMA_AUTH_SOCKET"' \
+    '[ -n "$PUMA_AUTH_BACKEND" ] && args="$args --auth-backend $PUMA_AUTH_BACKEND"' \
+    '[ -n "$GITALY_ADDR" ] && args="$args --gitaly-addr $GITALY_ADDR"' \
+    '[ -n "$GITALY_TOKEN" ] && args="$args --gitaly-token $GITALY_TOKEN"' \
+    '[ -n "$GITALY_CALLBACK_SOCKET" ] && args="$args --gitaly-callback-socket $GITALY_CALLBACK_SOCKET"' \
+    '[ -n "$PROMETHEUS_LISTEN_ADDR" ] && args="$args --prometheus-listen-addr $PROMETHEUS_LISTEN_ADDR"' \
+    'exec /opt/gitlab/embedded/bin/gitlab-workhorse $args' \
+    > /entrypoint.sh \
+    && chmod 0755 /entrypoint.sh
+
+# Optional jemalloc-backed allocator; opt-in via LD_PRELOAD to match the
+# monolithic deployment without forcing it.
+ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 \
+    WORKHORSE_LISTEN_ADDR=0.0.0.0:80 \
+    WORKHORSE_DOCUMENT_ROOT=/app/public \
+    WORKHORSE_LOG_FORMAT=json
+
+EXPOSE 80
+
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=5 \
+    CMD curl -sf http://localhost/health || exit 1
+
+ENTRYPOINT ["/entrypoint.sh"]

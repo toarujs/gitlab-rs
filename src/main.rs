@@ -1052,14 +1052,54 @@ async fn main() -> anyhow::Result<()> {
                     let _gitaly_handle: JoinHandle<()> = tokio::spawn(async move {
                         match tokio::net::UnixListener::bind(&callback_socket) {
                             Ok(uds) => {
-                                // Set socket permissions to 0777 so Gitaly (git user) can connect
+                                // Restrict the Gitaly callback socket to the `git`
+                                // user/group instead of exposing the full workhorse
+                                // router to every local process (was 0777).
                                 #[cfg(unix)]
                                 {
                                     use std::os::unix::fs::PermissionsExt;
+
+                                    fn git_owner() -> Option<(u32, u32)> {
+                                        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+                                        for line in passwd.lines() {
+                                            let mut parts = line.split(':');
+                                            if parts.next()? != "git" {
+                                                continue;
+                                            }
+                                            let _password = parts.next()?;
+                                            let uid = parts.next()?.parse().ok()?;
+                                            let gid = parts.next()?.parse().ok()?;
+                                            return Some((uid, gid));
+                                        }
+                                        None
+                                    }
+
+                                    let owned = git_owner()
+                                        .map(|(uid, gid)| {
+                                            std::os::unix::fs::chown(
+                                                &callback_socket,
+                                                Some(uid),
+                                                Some(gid),
+                                            )
+                                            .is_ok()
+                                        })
+                                        .unwrap_or(false);
                                     if let Ok(metadata) = std::fs::metadata(&callback_socket) {
                                         let mut perms = metadata.permissions();
-                                        perms.set_mode(0o777);
+                                        // Owner+group only when owned by git; fall back
+                                        // to 0666 if the git user is unavailable so
+                                        // Gitaly can still connect.
+                                        perms.set_mode(if owned { 0o660 } else { 0o666 });
                                         let _ = std::fs::set_permissions(&callback_socket, perms);
+                                    }
+                                    if owned {
+                                        tracing::info!(
+                                            "Gitaly callback socket restricted to git (0660)"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            "git user not found; Gitaly callback socket left 0666"
+                                        );
                                     }
                                 }
                                 tracing::info!("Gitaly callback socket listening on {}", callback_socket);

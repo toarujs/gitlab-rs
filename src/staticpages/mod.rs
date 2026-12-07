@@ -42,9 +42,9 @@ pub async fn serve_static_file(
     Path(path): Path<String>,
 ) -> Result<Response, StatusCode> {
     let doc_root = &state.download.document_root;
-    let client_encoding = compression::negotiate_encoding(&headers);
+    let accepts = compression::parse_accept_encoding(&headers);
 
-    let resources = compression::find_compression_resources(doc_root, &path, client_encoding).await;
+    let resources = compression::find_compression_resources(doc_root, &path, accepts).await;
 
     if let Some(error_response) = resources.error {
         let status = error_response.status();
@@ -99,10 +99,11 @@ pub async fn serve_static_file(
 
     if let Some(comp_ref) = resources.compressions.first() {
         if !crate::webide_nls::is_nls_messages_path(&path) {
-        let content = compression::read_file_to_bytes(&comp_ref.path).await.map_err(|e| {
-            tracing::error!("Failed to read compressed file: {}", e);
+        let file = tokio::fs::File::open(&comp_ref.path).await.map_err(|e| {
+            tracing::error!("Failed to open compressed file: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+        let body = Body::from_stream(ReaderStream::new(file));
 
         let mut response_headers = HeaderMap::new();
         response_headers.insert("content-type", content_type.parse().unwrap());
@@ -111,7 +112,7 @@ pub async fn serve_static_file(
         response_headers.insert("cache-control", cache_control.parse().unwrap());
         response_headers.insert("vary", "Accept-Encoding".parse().unwrap());
 
-        let response = (StatusCode::OK, response_headers, Body::from(content)).into_response();
+        let response = (StatusCode::OK, response_headers, body).into_response();
         return Ok(maybe_translate_nls(&path, &headers, response).await);
         }
     }
@@ -143,9 +144,9 @@ pub async fn serve_public_file(
 ) -> Result<Response, StatusCode> {
     let doc_root = &state.download.document_root;
     let path = format!("-/{}", subpath);
-    let client_encoding = compression::negotiate_encoding(&headers);
+    let accepts = compression::parse_accept_encoding(&headers);
 
-    let resources = compression::find_compression_resources(doc_root, &path, client_encoding).await;
+    let resources = compression::find_compression_resources(doc_root, &path, accepts).await;
 
     if resources.error.is_some() {
         return Err(StatusCode::NOT_FOUND);
@@ -155,10 +156,11 @@ pub async fn serve_public_file(
     let cache_control = resources.cache_control.as_deref().unwrap_or("public, max-age=3600");
 
     if let Some(comp_ref) = resources.compressions.first() {
-        let content = compression::read_file_to_bytes(&comp_ref.path).await.map_err(|e| {
-            tracing::error!("Failed to read compressed file: {}", e);
+        let file = tokio::fs::File::open(&comp_ref.path).await.map_err(|e| {
+            tracing::error!("Failed to open compressed file: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+        let body = Body::from_stream(ReaderStream::new(file));
 
         let mut response_headers = HeaderMap::new();
         response_headers.insert("content-type", content_type.parse().unwrap());
@@ -167,7 +169,7 @@ pub async fn serve_public_file(
         response_headers.insert("cache-control", cache_control.parse().unwrap());
         response_headers.insert("vary", "Accept-Encoding".parse().unwrap());
 
-        return Ok((StatusCode::OK, response_headers, Body::from(content)).into_response());
+        return Ok((StatusCode::OK, response_headers, body).into_response());
     }
 
     let file = tokio::fs::File::open(resources.original_path.as_ref().unwrap()).await.map_err(|e| {

@@ -68,9 +68,21 @@ impl RedisClient {
         let client = redis::Client::open(self.url.as_str())
             .map_err(|e| format!("redis client error: {}", e))?;
 
-        let manager = ConnectionManager::new(client)
-            .await
-            .map_err(|e| format!("redis connection error: {}", e))?;
+        // Bound both the initial connection and every command response so a
+        // wedged Redis (TCP accepted but not answering) fails fast instead of
+        // blocking request handling. Callers already fall back to Puma on
+        // error, so a hard timeout is the safe choice. The retry/backoff
+        // parameters match redis-rs defaults (2^try * 100ms, 6 tries).
+        let manager = ConnectionManager::new_with_backoff_and_timeouts(
+            client,
+            2,
+            100,
+            6,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .map_err(|e| format!("redis connection error: {}", e))?;
 
         let mut guard = self.manager.write().await;
         if guard.is_none() {

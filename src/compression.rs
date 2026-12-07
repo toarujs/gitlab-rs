@@ -32,18 +32,52 @@ impl CompressedEncoding {
 }
 
 pub fn negotiate_encoding(headers: &HeaderMap) -> Option<CompressedEncoding> {
-    let accept = headers
-        .get("accept-encoding")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    if accept.contains("br") {
+    let accepts = parse_accept_encoding(headers);
+    if accepts.br {
         Some(CompressedEncoding::Brotli)
-    } else if accept.contains("gzip") {
+    } else if accepts.gzip {
         Some(CompressedEncoding::Gzip)
     } else {
         None
     }
+}
+
+/// Accepted content encodings parsed from `Accept-Encoding`, honoring `q=0`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AcceptEncoding {
+    pub br: bool,
+    pub gzip: bool,
+}
+
+pub fn parse_accept_encoding(headers: &HeaderMap) -> AcceptEncoding {
+    let accept = headers
+        .get("accept-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut out = AcceptEncoding::default();
+    for part in accept.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let mut it = token.split(';');
+        let name = it.next().unwrap_or("").trim();
+        let q = it
+            .find_map(|attr| attr.trim().strip_prefix("q="))
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(1.0);
+        if q <= 0.0 {
+            continue;
+        }
+        match name {
+            "br" => out.br = true,
+            "gzip" | "*" => out.gzip = true,
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Marker inserted on git pack responses so CompressionLayer skips zstd/br.
@@ -118,15 +152,13 @@ pub async fn find_compressed_variant(
     let ext = encoding.extension();
     let compressed_path = PathBuf::from(format!("{}{}", original_path.to_string_lossy(), ext));
 
-    if compressed_path.exists() {
-        let metadata = fs::metadata(&compressed_path).await.ok()?;
-        if metadata.is_file() {
-            return Some(CompressedVariant {
-                path: compressed_path,
-                size: metadata.len(),
-                encoding,
-            });
-        }
+    let metadata = fs::metadata(&compressed_path).await.ok()?;
+    if metadata.is_file() {
+        return Some(CompressedVariant {
+            path: compressed_path,
+            size: metadata.len(),
+            encoding,
+        });
     }
 
     None
@@ -166,63 +198,41 @@ pub struct CompressionReference {
     pub size: u64,
 }
 
+fn error_resources(status: StatusCode) -> CompressionResources {
+    let mut res = CompressionResources::empty();
+    res.error = Some(
+        Response::builder()
+            .status(status)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    );
+    res
+}
+
 pub async fn find_compression_resources(
     doc_root: &Path,
     sub_path: &str,
-    client_encoding: Option<CompressedEncoding>,
+    accepts: AcceptEncoding,
 ) -> CompressionResources {
     let file_path = doc_root.join("assets").join(sub_path);
 
-    if !file_path.exists() {
-        let mut res = CompressionResources::empty();
-        res.error = Some(Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(axum::body::Body::empty())
-            .unwrap());
-        return res;
-    }
+    // Single async stat instead of blocking exists()/is_file() on the executor.
+    let metadata = match fs::metadata(&file_path).await {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return error_resources(StatusCode::NOT_FOUND),
+        Err(_) => return error_resources(StatusCode::NOT_FOUND),
+    };
 
-    if !file_path.is_file() {
-        let mut res = CompressionResources::empty();
-        res.error = Some(Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(axum::body::Body::empty())
-            .unwrap());
-        return res;
-    }
-
-    let sanitized = match file_path.canonicalize() {
+    // Async canonicalize (resolves symlinks for the traversal check) keeps the
+    // tokio worker from doing a blocking syscall per asset request.
+    let sanitized = match fs::canonicalize(&file_path).await {
         Ok(p) => p,
-        Err(_) => {
-            let mut res = CompressionResources::empty();
-            res.error = Some(Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(axum::body::Body::empty())
-                .unwrap());
-            return res;
-        }
+        Err(_) => return error_resources(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
     if !sanitized.starts_with(doc_root) {
-        let mut res = CompressionResources::empty();
-        res.error = Some(Response::builder()
-            .status(StatusCode::FORBIDDEN)
-            .body(axum::body::Body::empty())
-            .unwrap());
-        return res;
+        return error_resources(StatusCode::FORBIDDEN);
     }
-
-    let metadata = match fs::metadata(&file_path).await {
-        Ok(m) => m,
-        Err(_) => {
-            let mut res = CompressionResources::empty();
-            res.error = Some(Response::builder()
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-                .body(axum::body::Body::empty())
-                .unwrap());
-            return res;
-        }
-    };
 
     let content_type = mime_guess::from_path(&file_path)
         .first_or_octet_stream()
@@ -241,28 +251,24 @@ pub async fn find_compression_resources(
 
     let mut compressions = Vec::new();
 
-    if let Some(enc) = client_encoding {
+    // Prefer a brotli variant when the client accepts it and a `.br` file
+    // exists; otherwise use precompressed gzip. Only variants the client
+    // actually accepts are served, so `identity` clients get the original.
+    let mut candidates = Vec::new();
+    if accepts.br {
+        candidates.push(CompressedEncoding::Brotli);
+    }
+    if accepts.gzip {
+        candidates.push(CompressedEncoding::Gzip);
+    }
+    for enc in candidates {
         if let Some(variant) = find_compressed_variant(&file_path, enc).await {
             compressions.push(CompressionReference {
                 path: variant.path,
                 encoding: variant.encoding,
                 size: variant.size,
             });
-        }
-    } else {
-        if let Some(variant) = find_compressed_variant(&file_path, CompressedEncoding::Brotli).await {
-            compressions.push(CompressionReference {
-                path: variant.path,
-                encoding: variant.encoding,
-                size: variant.size,
-            });
-        }
-        if let Some(variant) = find_compressed_variant(&file_path, CompressedEncoding::Gzip).await {
-            compressions.push(CompressionReference {
-                path: variant.path,
-                encoding: variant.encoding,
-                size: variant.size,
-            });
+            break;
         }
     }
 
@@ -312,6 +318,30 @@ mod tests {
     fn test_negotiate_empty() {
         let headers = HeaderMap::new();
         assert_eq!(negotiate_encoding(&headers), None);
+    }
+
+    #[test]
+    fn parses_browser_accept_encoding() {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept-encoding", "gzip, deflate, br, zstd".parse().unwrap());
+        let a = parse_accept_encoding(&headers);
+        assert!(a.br && a.gzip);
+    }
+
+    #[test]
+    fn honors_q_zero() {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept-encoding", "br;q=0, gzip".parse().unwrap());
+        let a = parse_accept_encoding(&headers);
+        assert!(!a.br && a.gzip);
+    }
+
+    #[test]
+    fn gzip_only_does_not_claim_brotli() {
+        let mut headers = HeaderMap::new();
+        headers.insert("accept-encoding", "gzip".parse().unwrap());
+        let a = parse_accept_encoding(&headers);
+        assert!(!a.br && a.gzip);
     }
 
     #[test]

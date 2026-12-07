@@ -19,7 +19,7 @@ use gitaly::{
     ref_service_client::RefServiceClient,
     FindAllBranchesRequest, FindCommitRequest, FindCommitsRequest, FindDefaultBranchNameRequest,
     FindLocalBranchesRequest, GetArchiveRequest, GetBlobRequest, GetSnapshotRequest,
-    GetTreeEntriesRequest, GitCommit, InfoRefsRequest, LastCommitForPathRequest,
+    GetTreeEntriesRequest, GitCommit, InfoRefsRequest, InfoRefsResponse, LastCommitForPathRequest,
     PostReceivePackRequest, PostUploadPackRequest, PostUploadPackWithSidechannelRequest,
     RawDiffRequest, RawPatchRequest, Repository, TreeEntryRequest,
 };
@@ -39,6 +39,42 @@ pub struct GitalyServer {
 fn channel_cache() -> &'static StdMutex<HashMap<String, Channel>> {
     static CHANNELS: OnceLock<StdMutex<HashMap<String, Channel>>> = OnceLock::new();
     CHANNELS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Forward a Gitaly `InfoRefs` server stream to an `io` byte stream so the
+/// advertisement can be proxied to the git client without buffering it whole.
+fn stream_info_refs(
+    mut stream: tonic::Streaming<InfoRefsResponse>,
+    label: &'static str,
+) -> ReceiverStream<Result<Bytes, io::Error>> {
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(16);
+    tokio::spawn(async move {
+        let mut total = 0usize;
+        loop {
+            match stream.message().await {
+                Ok(Some(chunk)) => {
+                    if chunk.data.is_empty() {
+                        continue;
+                    }
+                    total += chunk.data.len();
+                    if tx.send(Ok(Bytes::from(chunk.data))).await.is_err() {
+                        tracing::warn!("{}: client disconnected after {} bytes", label, total);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    tracing::error!("{} stream response: {}", label, e);
+                    let _ = tx
+                        .send(Err(io::Error::new(io::ErrorKind::Other, e)))
+                        .await;
+                    break;
+                }
+            }
+        }
+        tracing::info!("{} stream response: {} bytes", label, total);
+    });
+    ReceiverStream::new(rx)
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +101,16 @@ pub struct BlobMeta {
     pub oid: String,
     pub size: i64,
     pub data: Vec<u8>,
+}
+
+/// Metadata from the first `GetBlob` message, needed to set response headers
+/// before streaming the remaining chunks.
+#[derive(Debug, Clone)]
+pub struct BlobStreamHead {
+    pub size: i64,
+    pub oid: String,
+    pub is_binary: bool,
+    pub first_data: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +216,7 @@ impl GitalyClient {
         }
     }
 
+    #[allow(dead_code)]
     pub async fn info_refs_upload_pack(&mut self, repo: &RepoInfo) -> Result<Vec<u8>, tonic::Status> {
         let repository = self.build_repo(repo);
         tracing::info!(
@@ -189,6 +236,7 @@ impl GitalyClient {
         Ok(data)
     }
 
+    #[allow(dead_code)]
     pub async fn info_refs_receive_pack(&mut self, repo: &RepoInfo) -> Result<Vec<u8>, tonic::Status> {
         let mut req = tonic::Request::new(InfoRefsRequest {
             repository: Some(self.build_repo(repo)),
@@ -200,6 +248,35 @@ impl GitalyClient {
             data.extend_from_slice(&chunk.data);
         }
         Ok(data)
+    }
+
+    /// Stream the `InfoRefs` advertisement for `git-upload-pack` without
+    /// buffering the whole ref list in memory. Gitaly already returns the
+    /// pkt-line formatted `# service=...` header and flush-pkt, so the chunks
+    /// can be forwarded to the client verbatim.
+    pub async fn info_refs_upload_pack_stream(
+        &mut self,
+        repo: &RepoInfo,
+    ) -> Result<ReceiverStream<Result<Bytes, io::Error>>, tonic::Status> {
+        let mut req = tonic::Request::new(InfoRefsRequest {
+            repository: Some(self.build_repo(repo)),
+        });
+        self.apply_auth(&mut req);
+        let stream = self.smart_http.info_refs_upload_pack(req).await?.into_inner();
+        Ok(stream_info_refs(stream, "info_refs_upload_pack"))
+    }
+
+    /// Stream the `InfoRefs` advertisement for `git-receive-pack`.
+    pub async fn info_refs_receive_pack_stream(
+        &mut self,
+        repo: &RepoInfo,
+    ) -> Result<ReceiverStream<Result<Bytes, io::Error>>, tonic::Status> {
+        let mut req = tonic::Request::new(InfoRefsRequest {
+            repository: Some(self.build_repo(repo)),
+        });
+        self.apply_auth(&mut req);
+        let stream = self.smart_http.info_refs_receive_pack(req).await?.into_inner();
+        Ok(stream_info_refs(stream, "info_refs_receive_pack"))
     }
 
     #[allow(dead_code)]
@@ -220,6 +297,60 @@ impl GitalyClient {
             result.extend_from_slice(&chunk.data);
         }
         Ok(result)
+    }
+
+    /// Stream the response of Gitaly's plain `PostUploadPack` RPC.
+    ///
+    /// This uses the regular server-streaming gRPC call (the same API Rails'
+    /// `Gitlab::GitalyClient::SmartHTTP` uses) instead of the yamux sidechannel.
+    /// The upload-pack request body is small and is sent directly in the
+    /// request message, so no sidechannel framing is needed, while the pack
+    /// response is streamed back chunk by chunk without buffering.
+    #[allow(dead_code)]
+    pub async fn post_upload_pack_stream(
+        &mut self,
+        repo: &RepoInfo,
+        data: Vec<u8>,
+    ) -> Result<ReceiverStream<Result<Bytes, io::Error>>, tonic::Status> {
+        let mut req = tonic::Request::new(PostUploadPackRequest {
+            repository: Some(self.build_repo(repo)),
+            data,
+            ..Default::default()
+        });
+        self.apply_auth(&mut req);
+        let mut stream = self.smart_http.post_upload_pack(req).await?.into_inner();
+
+        let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(16);
+        tokio::spawn(async move {
+            let mut total = 0usize;
+            loop {
+                match stream.message().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.data.is_empty() {
+                            continue;
+                        }
+                        total += chunk.data.len();
+                        if tx.send(Ok(Bytes::from(chunk.data))).await.is_err() {
+                            tracing::warn!(
+                                "upload-pack: client disconnected after {} bytes",
+                                total
+                            );
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::error!("upload-pack response: {}", e);
+                        let _ = tx
+                            .send(Err(io::Error::new(io::ErrorKind::Other, e)))
+                            .await;
+                        break;
+                    }
+                }
+            }
+            tracing::info!("post_upload_pack stream response: {} bytes", total);
+        });
+        Ok(ReceiverStream::new(rx))
     }
 
     pub async fn post_upload_pack_with_sidechannel(
@@ -269,7 +400,7 @@ impl GitalyClient {
 
         // Write request body to sidechannel using pktline framing
         // Gitaly's ServerConn.Read() strips pktline framing before passing to git-upload-pack
-        tracing::debug!("yamux: writing {} bytes to sidechannel (pktline framed)", request_body.len());
+        tracing::info!("yamux: writing {} bytes to sidechannel (pktline framed)", request_body.len());
         sidechannel.write_pktline_framed(&request_body).await
             .map_err(|e| tonic::Status::internal(format!("sidechannel write: {}", e)))?;
         tracing::info!("yamux: request body written, flushing");
@@ -483,6 +614,43 @@ impl GitalyClient {
         Ok(data)
     }
 
+    /// Stream a snapshot tarball instead of buffering it in Workhorse.
+    pub async fn get_snapshot_stream(
+        &mut self,
+        repo: &RepoInfo,
+        commit_id: &str,
+    ) -> Result<ReceiverStream<Result<Bytes, io::Error>>, tonic::Status> {
+        let mut req = tonic::Request::new(GetSnapshotRequest {
+            repository: Some(self.build_repo(repo)),
+            commit_id: commit_id.to_string(),
+        });
+        self.apply_auth(&mut req);
+        let mut stream = self.repository.get_snapshot(req).await?.into_inner();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(16);
+        tokio::spawn(async move {
+            loop {
+                match stream.message().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.data.is_empty() {
+                            continue;
+                        }
+                        if tx.send(Ok(Bytes::from(chunk.data))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(io::Error::new(io::ErrorKind::Other, e)))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(ReceiverStream::new(rx))
+    }
+
     pub async fn get_blob(
         &mut self,
         repo: &RepoInfo,
@@ -501,6 +669,72 @@ impl GitalyClient {
             data.extend_from_slice(&chunk.data);
         }
         Ok(data)
+    }
+
+    /// Stream a blob, returning metadata from the first message so the caller
+    /// can set `Content-Length`/`Content-Type` before forwarding the body.
+    pub async fn get_blob_stream(
+        &mut self,
+        repo: &RepoInfo,
+        oid: &str,
+        limit: i64,
+    ) -> Result<(BlobStreamHead, ReceiverStream<Result<Bytes, io::Error>>), tonic::Status> {
+        let mut req = tonic::Request::new(GetBlobRequest {
+            repository: Some(self.build_repo(repo)),
+            oid: oid.to_string(),
+            limit,
+        });
+        self.apply_auth(&mut req);
+        let mut stream = self.blob.get_blob(req).await?.into_inner();
+
+        let first = stream.message().await?;
+        let (head, first_data) = match first {
+            Some(chunk) => (
+                BlobStreamHead {
+                    size: chunk.size,
+                    oid: chunk.oid,
+                    is_binary: chunk.is_binary,
+                    first_data: chunk.data.clone(),
+                },
+                chunk.data,
+            ),
+            None => (
+                BlobStreamHead {
+                    size: 0,
+                    oid: String::new(),
+                    is_binary: false,
+                    first_data: Vec::new(),
+                },
+                Vec::new(),
+            ),
+        };
+
+        let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(16);
+        tokio::spawn(async move {
+            if !first_data.is_empty() && tx.send(Ok(Bytes::from(first_data))).await.is_err() {
+                return;
+            }
+            loop {
+                match stream.message().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.data.is_empty() {
+                            continue;
+                        }
+                        if tx.send(Ok(Bytes::from(chunk.data))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(io::Error::new(io::ErrorKind::Other, e)))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok((head, ReceiverStream::new(rx)))
     }
 
     pub async fn get_blob_with_meta(
@@ -799,6 +1033,45 @@ impl GitalyClient {
         Ok(data)
     }
 
+    /// Stream a raw diff instead of buffering the whole payload.
+    pub async fn raw_diff_stream(
+        &mut self,
+        repo: &RepoInfo,
+        left_commit_id: &str,
+        right_commit_id: &str,
+    ) -> Result<ReceiverStream<Result<Bytes, io::Error>>, tonic::Status> {
+        let mut req = tonic::Request::new(RawDiffRequest {
+            repository: Some(self.build_repo(repo)),
+            left_commit_id: left_commit_id.to_string(),
+            right_commit_id: right_commit_id.to_string(),
+        });
+        self.apply_auth(&mut req);
+        let mut stream = self.diff.raw_diff(req).await?.into_inner();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(16);
+        tokio::spawn(async move {
+            loop {
+                match stream.message().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.data.is_empty() {
+                            continue;
+                        }
+                        if tx.send(Ok(Bytes::from(chunk.data))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(io::Error::new(io::ErrorKind::Other, e)))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(ReceiverStream::new(rx))
+    }
+
     pub async fn raw_patch(
         &mut self,
         repo: &RepoInfo,
@@ -817,6 +1090,45 @@ impl GitalyClient {
             data.extend_from_slice(&chunk.data);
         }
         Ok(data)
+    }
+
+    /// Stream a formatted patch instead of buffering the whole payload.
+    pub async fn raw_patch_stream(
+        &mut self,
+        repo: &RepoInfo,
+        left_commit_id: &str,
+        right_commit_id: &str,
+    ) -> Result<ReceiverStream<Result<Bytes, io::Error>>, tonic::Status> {
+        let mut req = tonic::Request::new(RawPatchRequest {
+            repository: Some(self.build_repo(repo)),
+            left_commit_id: left_commit_id.to_string(),
+            right_commit_id: right_commit_id.to_string(),
+        });
+        self.apply_auth(&mut req);
+        let mut stream = self.diff.raw_patch(req).await?.into_inner();
+        let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(16);
+        tokio::spawn(async move {
+            loop {
+                match stream.message().await {
+                    Ok(Some(chunk)) => {
+                        if chunk.data.is_empty() {
+                            continue;
+                        }
+                        if tx.send(Ok(Bytes::from(chunk.data))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = tx
+                            .send(Err(io::Error::new(io::ErrorKind::Other, e)))
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(ReceiverStream::new(rx))
     }
 }
 

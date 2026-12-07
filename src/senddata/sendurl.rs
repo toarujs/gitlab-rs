@@ -8,6 +8,9 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use std::time::Duration;
 
+/// Maximum number of redirects followed by `send-url`.
+const MAX_SEND_URL_REDIRECTS: usize = 5;
+
 /// Send-URL parameters compatible with Go Workhorse format
 /// Go uses PascalCase field names, so we support both via aliases
 #[derive(Debug, Deserialize)]
@@ -155,69 +158,45 @@ fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-pub async fn send_url_inject(
-    json_data: String,
-    _headers: HeaderMap,
-) -> Result<Response, StatusCode> {
-    let params: SendUrlParams = serde_json::from_str(&json_data).map_err(|e| {
-        tracing::error!("Failed to parse send-url params: {}", e);
-        StatusCode::BAD_REQUEST
-    })?;
+/// Reject when any resolved address is in a blocked range. A DNS name can pass
+/// the literal check above yet resolve to an internal address (DNS rebinding),
+/// so every address it resolves to must also be validated.
+fn resolved_ips_are_safe(ips: &[std::net::IpAddr]) -> bool {
+    !ips.is_empty() && ips.iter().all(|ip| !is_blocked_ip(*ip))
+}
 
-    if !is_ssrf_safe(&params.url) {
-        tracing::warn!("SSRF blocked: {}", params.url);
-        return Err(StatusCode::FORBIDDEN);
+/// Resolve the URL host and return the validated addresses. IP literals are
+/// checked directly; domain names are resolved and every address must be safe.
+async fn resolve_safe_ips(url: &url::Url) -> Result<Vec<std::net::IpAddr>, ()> {
+    let host = url.host_str().filter(|h| !h.is_empty()).ok_or(())?;
+    let port = url.port_or_known_default().ok_or(())?;
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return if is_blocked_ip(ip) { Err(()) } else { Ok(vec![ip]) };
     }
 
-    let method = params.method.as_deref().unwrap_or("GET");
-    // Parse timeout from Go duration format (e.g., "10s", "1m30s")
-    let timeout = params.response_header_timeout.as_deref()
-        .and_then(|s| parse_go_duration(s))
-        .unwrap_or(30);
-    let allow_redirects = params.allow_redirects.unwrap_or(true);
+    let ips: Vec<std::net::IpAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| ())?
+        .map(|sa| sa.ip())
+        .collect();
+    if !resolved_ips_are_safe(&ips) {
+        return Err(());
+    }
+    Ok(ips)
+}
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout))
-        .redirect(if allow_redirects {
-            // Use custom redirect policy to validate each redirect target
-            reqwest::redirect::Policy::custom(|attempt| {
-                let url = attempt.url();
-                if !is_ssrf_safe(url.as_str()) {
-                    tracing::warn!("SSRF redirect blocked: {}", url);
-                    attempt.stop()
-                } else if attempt.previous().len() >= 5 {
-                    attempt.stop()
-                } else {
-                    attempt.follow()
-                }
-            })
-        } else {
-            reqwest::redirect::Policy::none()
-        })
+/// Build a client that pins `host` to a specific validated address so DNS cannot
+/// rebind the name to an internal IP between the check and the connection.
+fn build_pinned_client(host: &str, addr: std::net::SocketAddr) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .resolve(host, addr)
         .build()
-        .map_err(|e| {
-            tracing::error!("Failed to create send-url client: {}", e);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+}
 
-    let req = match method.to_uppercase().as_str() {
-        "GET" => client.get(&params.url),
-        "POST" => client.post(&params.url),
-        "PUT" => client.put(&params.url),
-        "DELETE" => client.delete(&params.url),
-        "HEAD" => client.head(&params.url),
-        _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
-    };
-
-    let response = req.send().await.map_err(|e| {
-        tracing::error!("Send-url request failed: {}", e);
-        StatusCode::BAD_GATEWAY
-    })?;
-
-    let status = axum::http::StatusCode::from_u16(response.status().as_u16())
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
+fn to_response(response: reqwest::Response, status: StatusCode) -> Response {
     let mut response_headers = HeaderMap::new();
     for (key, value) in response.headers() {
         if let Ok(name) = key.to_string().parse::<axum::http::HeaderName>() {
@@ -235,7 +214,99 @@ pub async fn send_url_inject(
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = status;
     *resp.headers_mut() = response_headers;
-    Ok(resp)
+    resp
+}
+
+pub async fn send_url_inject(
+    json_data: String,
+    _headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let params: SendUrlParams = serde_json::from_str(&json_data).map_err(|e| {
+        tracing::error!("Failed to parse send-url params: {}", e);
+        StatusCode::BAD_REQUEST
+    })?;
+
+    if !is_ssrf_safe(&params.url) {
+        tracing::warn!("SSRF blocked: {}", params.url);
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    // Parse timeout from Go duration format (e.g., "10s", "1m30s")
+    let timeout = params.response_header_timeout.as_deref()
+        .and_then(parse_go_duration)
+        .unwrap_or(30);
+    let allow_redirects = params.allow_redirects.unwrap_or(true);
+    let mut method = params.method.as_deref().unwrap_or("GET").to_uppercase();
+    let mut current = url::Url::parse(&params.url).map_err(|e| {
+        tracing::error!("Send-url invalid URL: {}", e);
+        StatusCode::BAD_REQUEST
+    })?;
+
+    // Follow redirects manually so each hop is resolved and validated against
+    // the SSRF policy, and the connection is pinned to the validated address.
+    for _hop in 0..=MAX_SEND_URL_REDIRECTS {
+        let ips = match resolve_safe_ips(&current).await {
+            Ok(ips) => ips,
+            Err(()) => {
+                tracing::warn!("SSRF blocked (resolved to internal address): {}", current);
+                return Err(StatusCode::FORBIDDEN);
+            }
+        };
+        let host = current.host_str().unwrap_or("").to_string();
+        let port = current.port_or_known_default().unwrap_or(80);
+        let client = build_pinned_client(&host, std::net::SocketAddr::new(ips[0], port)).map_err(|e| {
+            tracing::error!("Failed to create send-url client: {}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+        let req = match method.as_str() {
+            "GET" => client.get(current.clone()),
+            "POST" => client.post(current.clone()),
+            "PUT" => client.put(current.clone()),
+            "DELETE" => client.delete(current.clone()),
+            "HEAD" => client.head(current.clone()),
+            _ => return Err(StatusCode::METHOD_NOT_ALLOWED),
+        };
+
+        let response = req
+            .timeout(Duration::from_secs(timeout))
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::error!("Send-url request failed: {}", e);
+                StatusCode::BAD_GATEWAY
+            })?;
+
+        let status = StatusCode::from_u16(response.status().as_u16())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+
+        if allow_redirects && status.is_redirection() {
+            if let Some(location) = response.headers().get(reqwest::header::LOCATION) {
+                let location = match location.to_str() {
+                    Ok(v) => v,
+                    Err(_) => return Err(StatusCode::BAD_GATEWAY),
+                };
+                let next = match current.join(location) {
+                    Ok(u) => u,
+                    Err(_) => return Err(StatusCode::BAD_GATEWAY),
+                };
+                if !is_ssrf_safe(next.as_str()) {
+                    tracing::warn!("SSRF redirect blocked: {}", next);
+                    return Err(StatusCode::FORBIDDEN);
+                }
+                if matches!(status.as_u16(), 301 | 302 | 303) {
+                    method = "GET".to_string();
+                }
+                current = next;
+                continue;
+            }
+        }
+
+        return Ok(to_response(response, status));
+    }
+
+    tracing::warn!("Send-url too many redirects: {}", params.url);
+    Err(StatusCode::BAD_GATEWAY)
 }
 
 #[cfg(test)]
@@ -294,5 +365,24 @@ mod tests {
         assert!(!is_ssrf_safe("http://[::1]/secret"));
         assert!(!is_ssrf_safe("http://2130706433/"));
         assert!(!is_ssrf_safe("http://app.localhost/internal"));
+    }
+
+    #[test]
+    fn test_resolved_ips_reject_any_internal() {
+        use std::net::IpAddr;
+        let public: IpAddr = "93.184.216.34".parse().unwrap();
+        let public2: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let private: IpAddr = "10.0.0.5".parse().unwrap();
+        let metadata: IpAddr = "169.254.169.254".parse().unwrap();
+
+        assert!(resolved_ips_are_safe(&[public]));
+        assert!(resolved_ips_are_safe(&[public, public2]));
+        // A name resolving to any internal address must be refused even if it
+        // also has a public record (classic DNS-rebinding setup).
+        assert!(!resolved_ips_are_safe(&[public, loopback]));
+        assert!(!resolved_ips_are_safe(&[private]));
+        assert!(!resolved_ips_are_safe(&[metadata]));
+        assert!(!resolved_ips_are_safe(&[]));
     }
 }

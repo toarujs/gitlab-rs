@@ -11,6 +11,20 @@ use futures::prelude::*;
 const BACKCHANNEL_MAGIC: &[u8; 11] = b"backchannel";
 const SIDECHANNEL_MAGIC: &[u8; 11] = b"sidechannel";
 
+/// Maximum payload bytes per pktline frame. Gitaly's `MaxPktSize` is 65520 and
+/// the 4-byte hex length prefix counts toward it, so each chunk carries at most
+/// `65520 - 4` bytes. This keeps the prefix within 4 hex digits and the total
+/// length within the server's pktline buffer.
+const PKT_CHUNK_MAX: usize = 65520 - 4;
+
+/// Split `len` bytes into contiguous `(start, end)` pktline chunk ranges that
+/// never exceed [`PKT_CHUNK_MAX`] payload bytes.
+fn pktline_chunk_ranges(len: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..len)
+        .step_by(PKT_CHUNK_MAX)
+        .map(move |start| (start, (start + PKT_CHUNK_MAX).min(len)))
+}
+
 // Wrapper to implement futures AsyncRead/AsyncWrite for tokio streams
 struct TokioCompat<T>(T);
 
@@ -384,14 +398,22 @@ impl SidechannelStream {
         futures::io::AsyncWriteExt::write_all(&mut self.stream, data).await
     }
 
-    /// Write data wrapped in a pktline frame: [4-byte hex length][data]
-    /// This matches Gitaly's ClientConn.Write() framing protocol.
-    /// The length is a 4-byte hex string representing the total length including the 4-byte prefix.
+    /// Write data wrapped in pktline frames: [4-byte hex length][chunk], repeated.
+    /// This matches Gitaly's ClientConn.Write() framing protocol exactly: the
+    /// data is split into chunks of at most `MaxPktSize - 4` (65516) bytes so the
+    /// total length always fits in a 4-digit hex prefix and never exceeds the
+    /// server's 65520-byte pktline buffer. Writing an un-chunked body larger than
+    /// 65516 bytes would emit a 5-digit prefix (or an over-limit length), which
+    /// the server's pktline scanner rejects, misaligning the stream and causing
+    /// git-upload-pack to fail with "bad line length character".
     pub async fn write_pktline_framed(&mut self, data: &[u8]) -> io::Result<()> {
-        let total_len = data.len() + 4; // include the 4-byte length prefix itself
-        let header = format!("{:04x}", total_len);
-        futures::io::AsyncWriteExt::write_all(&mut self.stream, header.as_bytes()).await?;
-        futures::io::AsyncWriteExt::write_all(&mut self.stream, data).await?;
+        for (start, end) in pktline_chunk_ranges(data.len()) {
+            let chunk = &data[start..end];
+            let total_len = chunk.len() + 4; // include the 4-byte length prefix itself
+            let header = format!("{:04x}", total_len);
+            futures::io::AsyncWriteExt::write_all(&mut self.stream, header.as_bytes()).await?;
+            futures::io::AsyncWriteExt::write_all(&mut self.stream, chunk).await?;
+        }
         Ok(())
     }
 
@@ -513,3 +535,53 @@ async fn connect_raw(addr: &str) -> io::Result<CompatStream> {
         Ok(CompatStream::Tcp(TcpStream::connect(addr).await?))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pktline_chunks_empty_is_no_chunks() {
+        assert_eq!(pktline_chunk_ranges(0).collect::<Vec<_>>(), Vec::new());
+    }
+
+    #[test]
+    fn pktline_chunks_up_to_limit_is_single_chunk() {
+        assert_eq!(pktline_chunk_ranges(1).collect::<Vec<_>>(), vec![(0, 1)]);
+        assert_eq!(
+            pktline_chunk_ranges(PKT_CHUNK_MAX).collect::<Vec<_>>(),
+            vec![(0, PKT_CHUNK_MAX)]
+        );
+    }
+
+    #[test]
+    fn pktline_chunks_split_past_limit() {
+        assert_eq!(
+            pktline_chunk_ranges(PKT_CHUNK_MAX + 1).collect::<Vec<_>>(),
+            vec![(0, PKT_CHUNK_MAX), (PKT_CHUNK_MAX, PKT_CHUNK_MAX + 1)]
+        );
+    }
+
+    #[test]
+    fn pktline_chunks_are_contiguous_and_within_limit() {
+        let len = 200_000;
+        let ranges: Vec<_> = pktline_chunk_ranges(len).collect();
+        assert_eq!(ranges.first().unwrap().0, 0);
+        assert_eq!(ranges.last().unwrap().1, len);
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0, "chunks must be contiguous");
+        }
+        for (start, end) in ranges {
+            let payload = end - start;
+            assert!(payload <= PKT_CHUNK_MAX, "chunk exceeds pktline payload limit");
+            let total = payload + 4;
+            assert!(total <= 65520, "framed length exceeds MaxPktSize");
+            assert_eq!(
+                format!("{:04x}", total).len(),
+                4,
+                "length prefix must stay 4 hex digits"
+            );
+        }
+    }
+}
+

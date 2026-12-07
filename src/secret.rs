@@ -160,10 +160,11 @@ impl Secret {
             .map_err(|_| "Failed to create HMAC".to_string())?;
         mac.update(signing_input.as_bytes());
 
-        let expected_sig = base64_encode_bytes(&mac.finalize().into_bytes());
-        if expected_sig != parts[2] {
-            return Err("Invalid signature".to_string());
-        }
+        // Constant-time comparison: `verify_slice` uses the HMAC crate's
+        // constant-time equality instead of comparing the base64 strings.
+        let provided_sig = base64_decode(parts[2])?;
+        mac.verify_slice(&provided_sig)
+            .map_err(|_| "Invalid signature".to_string())?;
 
         let payload_bytes = base64_decode(parts[1])?;
         let claims: DefaultClaims = serde_json::from_slice(&payload_bytes)

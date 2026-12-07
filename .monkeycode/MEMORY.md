@@ -152,6 +152,8 @@
   - CI 长轮询 `GET/POST /api/v4/jobs/request`（`src/routes/ci_long_polling.rs`，默认时长 50s）实测四态（用 `Ci::Runner.first.token` 造 body `{"token":..,"last_update":..}`）：① `last_update` 与 Redis `runner:build_queue:<token>` 不符 → `AlreadyChanged` → 回源 Rails（204 + `x-runtime`）；② 相符且无变更 → 前端驻留整段时长后由 Workhorse 直接返回 204（无 `x-runtime`）；③ 相符期间 `SET` 新值并 `PUBLISH workhorse:notifications:<key>` → 立即 `SeenChange` → 回源；④ 非法 token → 403。Redis 容器 `gitlab-rs-cs-redis`。
   - 2026-10-16 `/api/v4/user` 加速：新增 `src/hotpath/user.rs` + `src/routes/user.rs`，`main.rs` 挂 `GET /api/v4/user`（`PUT`/`DELETE` 仍回源）。entity 按查看者分叉：admin 用 `Entities::UserWithAdmin`（42 字段，多 `is_admin`/`note`/`namespace_id`/`created_by`），非 admin 用 `UserPublic`（38 字段），用 `#[serde(flatten, skip_serializing_if)]` 实现。回退条件（宁可回源不猜）：上传头像、`user_preferences.timezone` 非空（`local_time` 依赖墙上时钟）、bot（`user_type != 0`，`redacted_name` 依赖查看者权限）、`locked_at` 非空、`commit_email == '_private'`、forti/duo OTP 开启。`can_create_group`=`users.can_create_group && allow_user_to_create_group_and_project?`（`allow_project_creation_for_guest_and_below || admin || highest_role > GUEST`）；gravatar 走 `GravatarService` 默认 size 40×scale 2 → `?s=80&d=identicon`（与 projects 的 `gravatar_url()` 同值）。验收：root（admin）与 e2e-maint（非 admin）accel 与 `X-Gitlab-Rs-Skip-Accel` JSON 全等；匿名 401；toaru（有上传头像）两边全等（走回退）；`?foo=bar` 回源、尾斜杠两边 404。实测 root 8.9ms vs 回源 150.8ms（~17×）。`cargo test --release` 344 passed；`scripts/verify-accel-parity.sh` 增 `current user (admin)`，`ALL_OK`。镜像 `latest`=`adab5d6e595f`（`git_sha`=`61f168a4...`），回退 tag `pre-useraccel`=`3886b5004c46`。临时 PAT id 56/57/58 已 revoke。
 
+  - 2026-12-07 安全硬化（9071 灰度 `novpush12`，FROM `novpush11`）：`send-url` 改「先解析再连接」防 DNS 重绑定 SSRF（`lookup_host` 校验全部解析 IP、`ClientBuilder::resolve` 把域名钉到已校验 IP、手动逐跳重定向 ≤5 跳）；Gitaly 回调 UDS 由 `0777` 收紧为 chown `git` 后 `0660`（本部署未配 `--gitaly-callback-socket`，该路径休眠）；`git-archive` 的 `archive_path` 拒绝非绝对/含 `..`，`resolve_local_repo_path` 加 canonicalize+git-data(`/var/opt/gitlab/git-data/repositories`) 根校验；`Secret::verify_jwt` 改 `Mac::verify_slice` 恒定时间。binary sha `9920482c…`、image `c5783995…`；`cargo test --lib` 370 passed；9070 healthy 150s、signin 200、`git ls-remote`+clone 正常。9061 仍 `toarujs/gitlab-rs:19.3.6-novpush6`。回退：canary compose 钉 `novpush11` 后 `up -d --no-deps --force-recreate web`。
+
 [2026-10-16 容器 PID 1 不回收子进程导致 PID 耗尽]
 - Date: 2026-10-16
 - Context: Discovered by Agent while diagnosing the 9061 production `gitlab` container (`sh: Cannot fork` / sshd `fork: Resource temporarily unavailable`)
@@ -196,3 +198,13 @@
   - 9061 CI：web `hostname=bak.toarujs.com`，job 在 `gitlab-bridge` 把该名解析到容器 IP；容器只听 80，`:9061` connection refused。走宿主机 SafeLine `:9061` 会被 WAF 对 Docker 网段 403。处理：sidecar `gitlab-ci-tls`（`network_mode: service:web`）用 SafeLine `cert_2` 在容器网卡听 9061 TLS，反代 `127.0.0.1:80`。文件：`/compose/gitlab/ci-tls-nginx.conf`，compose 服务 `ci-tls`。热更新 web 后必须 `docker restart gitlab-runner`，否则 `http://web:80` 会打到旧 IP。
   - 9061 runner：`privileged=true`（Auto DevOps `docker:dind`）；`volumes` 挂 `/etc/docker/daemon.json`（`docker.1ms.run` 镜像），否则 dind 直连 Docker Hub 超时。配置在 volume `runner-config` 的 `config.toml`。
   - 2026-11-18：`ci-tls` 默认 keepalive 会把 workhorse（PID 1）软限制 1024 FD 打满，`accept error: Too many open files`，9060 `/health` 与邀请页整站超时。处理：`ci-tls-nginx.conf` 对上游设 `proxy_set_header Connection close`；web compose `ulimits.nofile` 65535。重建顺序：`up -d --no-deps --force-recreate web` → 同样重建 `ci-tls`（`network_mode: service:web`）→ `docker restart gitlab-runner`。邀请发信失败仍由 initializer 渲染 `status: :bad_gateway`。
+
+[版本发布不变量：Hub ≤ 生产 ≤ 金丝雀]
+- Date: 2026-12-04
+- Context: User instruction while iterating canary-only deploys
+- Category: Operations & Deployment
+- Instructions:
+  - Docker Hub 上的镜像版本必须 ≤ 生产（9061）版本
+  - 金丝雀（9071）版本必须 ≥ 生产（9061）版本
+  - 即始终满足 `Hub ≤ 生产 ≤ 金丝雀`；推 Hub 前先确认不会超过生产版本，灰度金丝雀不得低于生产版本
+  - 当前：Hub `latest`=`19.3.6-novpush6`（digest `sha256:b3a788dc…`）= 生产 9061 `novpush6`；金丝雀 9071 `novpush11`（novpush7=Redis 超时、novpush8=bodylimit 流式封顶、novpush9=前端节流：去 Italic 字体预载 + main/runtime 提权 + 预压静态资源改流式 + 异步 fs、novpush10=GitLabSans/Mono 字体 latin 子集化 -414KB、novpush11=登录页无关 chunk（super_sidebar/search/tracker）降优先级；均未推 Hub、未上生产）。前端累计：登录页关键字节约 2.22MB→1.575MB（-29%）
