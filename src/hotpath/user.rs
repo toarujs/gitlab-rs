@@ -226,7 +226,7 @@ async fn load_current_user(
                u.created_by_id,
                ud.bio, ud.location, ud.linkedin, ud.twitter, ud.discord,
                ud.website_url, ud.github, ud.job_title, ud.pronouns, ud.company,
-               up.timezone, u.provisioned_by_project_id
+               up.timezone, ud.provisioned_by_project_id
              FROM users u
              LEFT JOIN user_details ud ON ud.user_id = u.id
              LEFT JOIN user_preferences up ON up.user_id = u.id
