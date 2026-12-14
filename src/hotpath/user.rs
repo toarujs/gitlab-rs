@@ -76,12 +76,13 @@ pub struct CurrentUser {
     pub admin: Option<AdminExtras>,
 }
 
-/// `Entities::UserWithAdmin` adds four attributes on top of `UserPublic`.
+/// `Entities::UserWithAdmin` adds admin-only attributes on top of `UserPublic`.
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 pub struct AdminExtras {
     pub is_admin: bool,
     pub note: Option<String>,
     pub namespace_id: Option<i64>,
+    pub provisioned_by_project_id: Option<i64>,
     pub created_by: Option<UserBasicItem>,
 }
 
@@ -225,7 +226,7 @@ async fn load_current_user(
                u.created_by_id,
                ud.bio, ud.location, ud.linkedin, ud.twitter, ud.discord,
                ud.website_url, ud.github, ud.job_title, ud.pronouns, ud.company,
-               up.timezone
+               up.timezone, u.provisioned_by_project_id
              FROM users u
              LEFT JOIN user_details ud ON ud.user_id = u.id
              LEFT JOIN user_preferences up ON up.user_id = u.id
@@ -328,6 +329,7 @@ async fn load_current_user(
             is_admin: admin,
             note: pg_opt_string(&row, 21),
             namespace_id,
+            provisioned_by_project_id: pg_opt_i64(&row, 37),
             created_by,
         })
     } else {
