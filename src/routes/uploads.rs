@@ -223,6 +223,27 @@ pub async fn handle_repository_branches(
     }
 }
 
+pub async fn handle_repository_tags(
+    State(state): State<crate::state::AppState>,
+    req: Request<Body>,
+) -> Response {
+    match crate::hotpath::repo::accelerate(&state, &req).await {
+        crate::hotpath::repo::AccelResult::Hit(resp) => return resp,
+        crate::hotpath::repo::AccelResult::Fallback { reason, error } => {
+            tracing::warn!(
+                path_template = %crate::hotpath::TAGS_PATH_TEMPLATE,
+                reason = %reason,
+                error = error,
+                "Repository tags GET accelerate fallback to Puma"
+            );
+        }
+    }
+    match proxy::proxy_handler(State(state), req).await {
+        Ok(resp) => resp,
+        Err(status) => (status, "").into_response(),
+    }
+}
+
 pub async fn handle_repository_archive(
     State(state): State<crate::state::AppState>,
     req: Request<Body>,

@@ -734,6 +734,10 @@ async fn main() -> anyhow::Result<()> {
             get(routes::uploads::handle_repository_branches).fallback(proxy::proxy_handler),
         )
         .route(
+            "/api/v4/projects/:project_id/repository/tags",
+            get(routes::uploads::handle_repository_tags).fallback(proxy::proxy_handler),
+        )
+        .route(
             "/api/v4/projects/:project_id/repository/commits",
             get(routes::uploads::handle_repository_commits)
                 .post(routes::uploads::handle_repository_commits),

@@ -14,7 +14,7 @@ use url::form_urlencoded;
 use super::acl;
 use super::auth;
 use super::{ARCHIVE_PATH_TEMPLATE, COMMITS_PATH_TEMPLATE, TREE_PATH_TEMPLATE};
-use super::{BRANCHES_PATH_TEMPLATE, COMMIT_SHOW_PATH_TEMPLATE};
+use super::{BRANCHES_PATH_TEMPLATE, COMMIT_SHOW_PATH_TEMPLATE, TAGS_PATH_TEMPLATE};
 use crate::gitaly::{gitaly::GitCommit, GitalyClient, GitalyServer, RepoInfo};
 use crate::state::AppState;
 
@@ -79,12 +79,23 @@ pub struct BranchesRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagsRequest {
+    pub project_id: String,
+    pub order_by: Option<String>,
+    pub sort: Option<String>,
+    pub search: Option<String>,
+    pub page: u32,
+    pub per_page: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoRead {
     Tree(TreeRequest),
     Commits(CommitsRequest),
     Archive(ArchiveRequest),
     Commit(CommitShowRequest),
     Branches(BranchesRequest),
+    Tags(TagsRequest),
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
@@ -195,7 +206,16 @@ pub fn parse_repo_read(
             query,
         )?));
     }
-    Err("not a tree/commits/archive/commit/branches path".to_string())
+    if let Some(project_id) = rest.strip_suffix("/repository/tags") {
+        if project_id.is_empty() || project_id.contains("/repository/") {
+            return Err("not a tags path".to_string());
+        }
+        return Ok(RepoRead::Tags(parse_tags_query(
+            percent_decode(project_id),
+            query,
+        )?));
+    }
+    Err("not a tree/commits/archive/commit/branches/tags path".to_string())
 }
 
 fn parse_tree_query(project_id: String, query: Option<&str>) -> Result<TreeRequest, String> {
@@ -306,6 +326,59 @@ fn parse_branches_query(project_id: String, query: Option<&str>) -> Result<Branc
             "search" | "regex" | "page_token" => {
                 if !value.is_empty() {
                     return Err(format!("unsupported filter: {key}"));
+                }
+            }
+            other => return Err(format!("unknown filter: {other}")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn parse_tags_query(project_id: String, query: Option<&str>) -> Result<TagsRequest, String> {
+    let mut parsed = TagsRequest {
+        project_id,
+        order_by: None,
+        sort: None,
+        search: None,
+        page: 1,
+        per_page: DEFAULT_PER_PAGE,
+    };
+    for (key, value) in form_pairs(query) {
+        match key.as_str() {
+            "order_by" => {
+                if !value.is_empty() {
+                    match value.as_str() {
+                        "name" | "updated" | "version" => parsed.order_by = Some(value),
+                        other => return Err(format!("unknown order_by: {other}")),
+                    }
+                }
+            }
+            "sort" => {
+                if !value.is_empty() {
+                    match value.as_str() {
+                        "asc" | "desc" => parsed.sort = Some(value),
+                        other => return Err(format!("unknown sort: {other}")),
+                    }
+                }
+            }
+            "search" => {
+                if !value.is_empty() {
+                    parsed.search = Some(value);
+                }
+            }
+            "page" => {
+                if !value.is_empty() {
+                    parsed.page = parse_page(&value)?;
+                }
+            }
+            "per_page" => {
+                if !value.is_empty() {
+                    parsed.per_page = parse_per_page(&value)?;
+                }
+            }
+            "page_token" => {
+                if !value.is_empty() {
+                    return Err("unsupported filter: page_token".to_string());
                 }
             }
             other => return Err(format!("unknown filter: {other}")),
@@ -516,6 +589,8 @@ fn path_template_for(path: &str) -> &'static str {
         COMMIT_SHOW_PATH_TEMPLATE
     } else if path.contains("/repository/branches") {
         BRANCHES_PATH_TEMPLATE
+    } else if path.contains("/repository/tags") {
+        TAGS_PATH_TEMPLATE
     } else {
         COMMITS_PATH_TEMPLATE
     }
@@ -540,6 +615,7 @@ async fn accelerate_inner(state: &AppState, req: &super::CapturedRequest) -> Acc
         RepoRead::Archive(_) => ARCHIVE_PATH_TEMPLATE,
         RepoRead::Commit(_) => COMMIT_SHOW_PATH_TEMPLATE,
         RepoRead::Branches(_) => BRANCHES_PATH_TEMPLATE,
+        RepoRead::Tags(_) => TAGS_PATH_TEMPLATE,
     };
 
     let Some(database_url) = state.hotpath.database_url.as_deref() else {
@@ -565,6 +641,7 @@ async fn accelerate_inner(state: &AppState, req: &super::CapturedRequest) -> Acc
         RepoRead::Archive(a) => a.project_id.as_str(),
         RepoRead::Commit(c) => c.project_id.as_str(),
         RepoRead::Branches(b) => b.project_id.as_str(),
+        RepoRead::Tags(t) => t.project_id.as_str(),
     };
     let (project, membership) = match load_project(database_url, project_id, identity.user_id).await {
         Ok(Some((project, membership))) => {
@@ -599,6 +676,7 @@ async fn accelerate_inner(state: &AppState, req: &super::CapturedRequest) -> Acc
         RepoRead::Branches(branches) => {
             fetch_branches(state, &project, branches, &identity, membership).await
         }
+        RepoRead::Tags(tags) => fetch_tags(state, &project, tags).await,
     }
 }
 
@@ -1336,12 +1414,182 @@ async fn fetch_branches(
     AccelResult::Hit(json_branches(items, req.page, req.per_page, page.total))
 }
 
+const MAX_TAGS: usize = 10_000;
+
+#[derive(Debug, Serialize, Clone)]
+pub struct TagBody {
+    pub name: String,
+    pub message: Option<String>,
+    pub target: String,
+    pub commit: CommitListItem,
+    pub release: Option<serde_json::Value>,
+    pub protected: bool,
+    pub created_at: Option<String>,
+}
+
+async fn fetch_tags(state: &AppState, project: &ProjectRow, req: TagsRequest) -> AccelResult {
+    if req.search.is_some() {
+        return AccelResult::Fallback {
+            reason: "tags search unsupported".to_string(),
+            error: false,
+        };
+    }
+    let key = match req.order_by.as_deref() {
+        None | Some("") | Some("updated") => 1, // CREATORDATE
+        Some("name") => 0,                      // REFNAME
+        Some("version") => 2,                   // VERSION_REFNAME
+        Some(other) => {
+            return AccelResult::Fallback {
+                reason: format!("unknown order_by: {other}"),
+                error: false,
+            };
+        }
+    };
+    let direction = match req.sort.as_deref() {
+        None | Some("") | Some("desc") => 1, // DESCENDING
+        Some("asc") => 0,                    // ASCENDING
+        Some(other) => {
+            return AccelResult::Fallback {
+                reason: format!("unknown sort: {other}"),
+                error: false,
+            };
+        }
+    };
+    let Some(database_url) = state.hotpath.database_url.as_deref() else {
+        return record_error(state, TAGS_PATH_TEMPLATE, "postgres not configured");
+    };
+    let protected = match load_protected_tag_names(database_url, project.id).await {
+        Ok(names) => names,
+        Err(e) => {
+            return record_error(
+                state,
+                TAGS_PATH_TEMPLATE,
+                &format!("postgres protected tags: {e}"),
+            )
+        }
+    };
+    let release_tags = match load_release_tags(database_url, project.id).await {
+        Ok(tags) => tags,
+        Err(e) => {
+            return record_error(state, TAGS_PATH_TEMPLATE, &format!("postgres releases: {e}"))
+        }
+    };
+    let mut client = match connect_gitaly(state).await {
+        Ok(c) => c,
+        Err(e) => return record_error(state, TAGS_PATH_TEMPLATE, &e),
+    };
+    let repo = repo_info(project);
+    let rows = match client.find_all_tags(&repo, key, direction).await {
+        Ok(rows) => rows,
+        Err(status) if status.code() == tonic::Code::NotFound => return not_found_hit(),
+        Err(e) => {
+            return record_error(state, TAGS_PATH_TEMPLATE, &format!("gitaly tags: {e}"))
+        }
+    };
+    if rows.len() > MAX_TAGS {
+        return AccelResult::Fallback {
+            reason: "too many tags".to_string(),
+            error: false,
+        };
+    }
+    let page = paginate(&rows, req.page, req.per_page);
+    let base = gitlab_base_url();
+    let mut items: Vec<TagBody> = Vec::with_capacity(page.items.len());
+    for tag in page.items {
+        let name = utf8_lossy(&tag.name);
+        let Some(target_commit) = tag.target_commit.as_ref() else {
+            return AccelResult::Fallback {
+                reason: "tag without commit".to_string(),
+                error: false,
+            };
+        };
+        // Annotated tags expose a distinct tag object id and a tagger; lightweight
+        // tags point straight at the commit and have neither.
+        let annotated = tag.id != target_commit.id;
+        let message = if annotated {
+            if tag.message.is_empty() {
+                if tag.message_size > 0 {
+                    return AccelResult::Fallback {
+                        reason: "tag message truncated".to_string(),
+                        error: false,
+                    };
+                }
+                Some(String::new())
+            } else {
+                Some(utf8_lossy(&tag.message))
+            }
+        } else {
+            None
+        };
+        let created_at = if annotated {
+            Some(match tag.tagger.as_ref() {
+                Some(tagger) => format_commit_time(tagger.date.as_ref(), &tagger.timezone),
+                None => String::new(),
+            })
+        } else {
+            None
+        };
+        if release_tags.contains(&name) {
+            return AccelResult::Fallback {
+                reason: "tag release unsupported".to_string(),
+                error: false,
+            };
+        }
+        let is_protected = protected
+            .iter()
+            .any(|pattern| protected_ref_matches(pattern, &name));
+        items.push(TagBody {
+            name: name.clone(),
+            message,
+            target: tag.id.clone(),
+            commit: commit_list_item(target_commit, &base, &project.full_path),
+            release: None,
+            protected: is_protected,
+            created_at,
+        });
+    }
+    AccelResult::Hit(json_tags(items, req.page, req.per_page, page.total))
+}
+
+async fn load_protected_tag_names(connstr: &str, project_id: i64) -> Result<Vec<String>, String> {
+    let client = pg_client(connstr).await?;
+    let rows = client
+        .query("SELECT name FROM protected_tags WHERE project_id = $1", &[&project_id])
+        .await
+        .map_err(pg_err)?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.try_get::<_, String>(0).ok())
+        .collect())
+}
+
+async fn load_release_tags(connstr: &str, project_id: i64) -> Result<HashSet<String>, String> {
+    let client = pg_client(connstr).await?;
+    let rows = client
+        .query(
+            "SELECT tag FROM releases WHERE project_id = $1 AND tag IS NOT NULL",
+            &[&project_id],
+        )
+        .await
+        .map_err(pg_err)?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.try_get::<_, String>(0).ok())
+        .collect())
+}
+
+fn json_tags(items: Vec<TagBody>, page: u32, per_page: u32, total: usize) -> Response {
+    let json = serde_json::to_vec(&items).unwrap_or_else(|_| b"[]".to_vec());
+    let mut headers = pagination_headers(page, per_page, Some(total as u32), items.len());
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    (StatusCode::OK, headers, json).into_response()
+}
+
 struct ProtectedRule {
     name: String,
     push_levels: Vec<i32>,
     merge_levels: Vec<i32>,
 }
-
 async fn load_protected_rules(
     connstr: &str,
     project_id: i64,

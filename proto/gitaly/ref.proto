@@ -11,6 +11,7 @@ service RefService {
   rpc FindDefaultBranchName(FindDefaultBranchNameRequest) returns (FindDefaultBranchNameResponse);
   rpc FindLocalBranches(FindLocalBranchesRequest) returns (stream FindLocalBranchesResponse);
   rpc FindAllBranches(FindAllBranchesRequest) returns (stream FindAllBranchesResponse);
+  rpc FindAllTags(FindAllTagsRequest) returns (stream FindAllTagsResponse);
 }
 
 message FindDefaultBranchNameRequest {
@@ -58,4 +59,39 @@ message FindAllBranchesResponse {
     GitCommit target = 2;
   }
   repeated Branch branches = 1;
+}
+
+message FindAllTagsRequest {
+  Repository repository = 1;
+  SortBy sort_by = 2;
+  PaginationParameter pagination_params = 3;
+
+  message SortBy {
+    Key key = 1;
+    Direction direction = 2;
+
+    enum Key {
+      REFNAME = 0;
+      CREATORDATE = 1;
+      VERSION_REFNAME = 2;
+    }
+
+    enum Direction {
+      ASCENDING = 0;
+      DESCENDING = 1;
+    }
+  }
+}
+
+message FindAllTagsResponse {
+  repeated Tag tags = 1;
+}
+
+message Tag {
+  bytes name = 1;
+  string id = 2;
+  GitCommit target_commit = 3;
+  bytes message = 4;
+  int64 message_size = 5;
+  CommitAuthor tagger = 6;
 }

@@ -28,6 +28,7 @@ pub const COMMITS_PATH_TEMPLATE: &str = "/api/v4/projects/:id/repository/commits
 pub const ARCHIVE_PATH_TEMPLATE: &str = "/api/v4/projects/:id/repository/archive";
 pub const COMMIT_SHOW_PATH_TEMPLATE: &str = "/api/v4/projects/:id/repository/commits/:sha";
 pub const BRANCHES_PATH_TEMPLATE: &str = "/api/v4/projects/:id/repository/branches";
+pub const TAGS_PATH_TEMPLATE: &str = "/api/v4/projects/:id/repository/tags";
 pub const LFS_OBJECT_PATH_TEMPLATE: &str = "/:namespace/:project.git/gitlab-lfs/objects/:oid";
 
 /// Send-safe copy of the HTTP bits hotpath accelerate needs.

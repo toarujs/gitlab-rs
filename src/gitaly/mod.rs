@@ -17,8 +17,9 @@ use gitaly::{
     repository_service_client::RepositoryServiceClient,
     smart_http_service_client::SmartHttpServiceClient,
     ref_service_client::RefServiceClient,
-    FindAllBranchesRequest, FindCommitRequest, FindCommitsRequest, FindDefaultBranchNameRequest,
-    FindLocalBranchesRequest, GetArchiveRequest, GetBlobRequest, GetSnapshotRequest,
+    FindAllBranchesRequest, FindAllTagsRequest, FindCommitRequest, FindCommitsRequest,
+    FindDefaultBranchNameRequest, FindLocalBranchesRequest, GetArchiveRequest, GetBlobRequest,
+    GetSnapshotRequest,
     GetTreeEntriesRequest, GitCommit, InfoRefsRequest, InfoRefsResponse, LastCommitForPathRequest,
     PostReceivePackRequest, PostUploadPackRequest, PostUploadPackWithSidechannelRequest,
     RawDiffRequest, RawPatchRequest, Repository, TreeEntryRequest,
@@ -1011,6 +1012,30 @@ impl GitalyClient {
             }
         }
         Ok(out)
+    }
+
+    pub async fn find_all_tags(
+        &mut self,
+        repo: &RepoInfo,
+        key: i32,
+        direction: i32,
+    ) -> Result<Vec<gitaly::Tag>, tonic::Status> {
+        use gitaly::find_all_tags_request::SortBy;
+        let mut req = tonic::Request::new(FindAllTagsRequest {
+            repository: Some(self.build_repo(repo)),
+            sort_by: Some(SortBy {
+                key,
+                direction,
+            }),
+            pagination_params: None,
+        });
+        self.apply_auth(&mut req);
+        let mut stream = self.refs.find_all_tags(req).await?.into_inner();
+        let mut tags = Vec::new();
+        while let Some(chunk) = stream.message().await? {
+            tags.extend(chunk.tags);
+        }
+        Ok(tags)
     }
 
     pub async fn raw_diff(
