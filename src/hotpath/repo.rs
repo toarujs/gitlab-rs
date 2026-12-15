@@ -1506,26 +1506,25 @@ async fn fetch_tags(state: &AppState, project: &ProjectRow, req: TagsRequest) ->
         // Annotated tags expose a distinct tag object id and a tagger; lightweight
         // tags point straight at the commit and have neither.
         let annotated = tag.id != target_commit.id;
-        let message = if annotated {
-            if tag.message.is_empty() {
-                if tag.message_size > 0 {
-                    return AccelResult::Fallback {
-                        reason: "tag message truncated".to_string(),
-                        error: false,
-                    };
-                }
-                Some(String::new())
-            } else {
-                Some(utf8_lossy(&tag.message))
-            }
+        // Gitaly returns the annotation text for annotated tags and an empty byte
+        // string for lightweight tags; Rails serialises both verbatim (so a
+        // lightweight tag yields ""), only nullifying messages it truncated.
+        let message = if tag.message.is_empty() && tag.message_size > 0 {
+            return AccelResult::Fallback {
+                reason: "tag message truncated".to_string(),
+                error: false,
+            };
         } else {
-            None
+            Some(utf8_lossy(&tag.message))
         };
         let created_at = if annotated {
-            Some(match tag.tagger.as_ref() {
+            // The tag entity renders its timestamp through Ruby's `Time#iso8601`,
+            // which uses a `Z` suffix for UTC instead of the `+00:00` seen on the
+            // commit entity's dates.
+            Some(format_iso8601_utc_z(match tag.tagger.as_ref() {
                 Some(tagger) => format_commit_time(tagger.date.as_ref(), &tagger.timezone),
                 None => String::new(),
-            })
+            }))
         } else {
             None
         };
@@ -1884,6 +1883,13 @@ pub fn format_commit_time(date: Option<&prost_types::Timestamp>, timezone: &[u8]
         .from_utc_datetime(&utc.naive_utc())
         .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
         .to_string()
+}
+
+fn format_iso8601_utc_z(timestamp: String) -> String {
+    match timestamp.strip_suffix("+00:00") {
+        Some(prefix) => format!("{prefix}Z"),
+        None => timestamp,
+    }
 }
 
 fn parse_tz_offset(timezone: &[u8]) -> FixedOffset {
