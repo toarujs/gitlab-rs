@@ -13,15 +13,19 @@
 - if project.forked?
   #js-fork-info{ data: vue_fork_divergence_data(project, ref) }
 
-.info-well
-  #js-last-commit{ data: { history_link: project_commits_path(project, ref)} }
-
-  .gl-hidden{ class: '@sm/panel:gl-block' }
-    - if project.licensed_feature_available?(:code_owners)
-      #js-code-owners{ data: { blob_path: blob.path, project_path: @project.full_path, branch: @ref, can_view_branch_rules: can_view_branch_rules?, branch_rules_path: branch_rules_path } }
+.gl-bg-subtle.gl-border.gl-rounded-lg.gl-overflow-clip
+  #js-last-commit.gl-flex.gl-items-center.gl-justify-center.gl-m-auto{ data: { history_link: project_commits_path(project, ref)} }
+    .gl-flex.gl-grow.gl-items-center.gl-gap-3.gl-p-4{ aria: { hidden: 'true' } }
+      .gl-animate-skeleton-loader.gl-h-7.gl-w-7.gl-shrink-0.gl-rounded-full
+      .gl-flex.gl-grow.gl-flex-col.gl-gap-2
+        .gl-animate-skeleton-loader.gl-h-4.gl-w-30.gl-max-w-full.gl-rounded-default
+        .gl-animate-skeleton-loader.gl-h-3.gl-w-20.gl-max-w-full.gl-rounded-default
+  - if project.licensed_feature_available?(:code_owners)
+    #js-code-owners{ data: { blob_path: blob.path, project_path: @project.full_path, branch: @ref, can_view_branch_rules: can_view_branch_rules?, branch_rules_path: branch_rules_path } }
+  #js-blob-auxiliary-viewer
     = render "projects/blob/auxiliary_viewer", blob: blob, ref: @ref
 
-#blob-content-holder.blob-content-holder.js-per-page{ data: { blame_per_page: Gitlab::Git::BlamePagination::PAGINATION_PER_PAGE } }
+#blob-content-holder.blob-content-holder
   - if @code_navigation_path
     #js-code-navigation{ data: { code_navigation_path: @code_navigation_path, blob_path: blob.path, definition_path_prefix: project_blob_path(@project, @ref, ref_type: @ref_type) } }
   - if !expanded
