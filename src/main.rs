@@ -493,6 +493,7 @@ async fn main() -> anyhow::Result<()> {
             backend_url,
             client: proxy_client,
             auth_socket: cli.auth_socket.filter(|s| !s.is_empty()),
+            cable_socket: cli.cable_socket.filter(|s| !s.is_empty()),
             git_backend_url: cli.git_backend.filter(|s| !s.is_empty()),
             circuit_breaker: toml_config.as_ref().and_then(|c| c.circuit_breaker.as_ref()).map(|_| {
                 proxy::CircuitBreaker::new(5, std::time::Duration::from_secs(60))
@@ -1191,7 +1192,7 @@ async fn serve_with_tls(
 
                     if let Err(e) =
                         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                            .serve_connection(
+                            .serve_connection_with_upgrades(
                                 hyper_util::rt::TokioIo::new(tls_stream),
                                 hyper_util::service::TowerToHyperService::new(service),
                             )
@@ -1221,7 +1222,7 @@ async fn serve_unix(listener: tokio::net::UnixListener, app: Router) -> anyhow::
 
             if let Err(e) =
                 hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection(
+                    .serve_connection_with_upgrades(
                         hyper_util::rt::TokioIo::new(stream),
                         hyper_util::service::TowerToHyperService::new(service),
                     )

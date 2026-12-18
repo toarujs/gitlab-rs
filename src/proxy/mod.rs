@@ -1,7 +1,10 @@
 #![allow(dead_code)]
 use axum::{
     body::Body,
-    extract::State,
+    extract::{
+        ws::{Message as ClientMessage, WebSocket, WebSocketUpgrade},
+        State,
+    },
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
@@ -13,10 +16,13 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::RwLock;
 use tokio_stream::wrappers::ReceiverStream;
-use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame as BackendCloseFrame;
+use tokio_tungstenite::tungstenite::Message as BackendMessage;
+use tokio_tungstenite::{client_async, connect_async, MaybeTlsStream, WebSocketStream};
 use url::Url;
 
 use super::forwardheaders;
@@ -134,6 +140,7 @@ pub struct ProxyState {
     pub backend_url: Url,
     pub client: Client,
     pub auth_socket: Option<String>,
+    pub cable_socket: Option<String>,
     pub git_backend_url: Option<String>,
     pub circuit_breaker: Option<CircuitBreaker>,
     pub connection_pool: ConnectionPool,
@@ -1079,75 +1086,230 @@ fn strip_secure_from_set_cookie(headers: &mut HeaderMap) {
     }
 }
 
+fn build_websocket_request(
+    scheme: &str,
+    authority: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<tokio_tungstenite::tungstenite::ClientRequestBuilder, StatusCode> {
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let ws_uri: Uri = format!("{}://{}{}", scheme, authority, path_and_query)
+        .parse()
+        .map_err(|e| {
+            tracing::error!("Invalid WebSocket backend URI: {}", e);
+            StatusCode::BAD_GATEWAY
+        })?;
+
+    let mut builder = tokio_tungstenite::tungstenite::ClientRequestBuilder::new(ws_uri);
+
+    for name in [
+        "origin",
+        "user-agent",
+        "authorization",
+        "accept-language",
+    ] {
+        for value in headers.get_all(name) {
+            if let Ok(v) = value.to_str() {
+                builder = builder.with_header(name, v);
+            }
+        }
+    }
+
+    // Rails ActionCable identifies the session from the request cookie.
+    let cookie_header = headers
+        .get_all("cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join("; ");
+    if !cookie_header.is_empty() {
+        builder = builder.with_header("cookie", cookie_header);
+    }
+
+    let subprotocols: Vec<String> = headers
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    for proto in &subprotocols {
+        builder = builder.with_sub_protocol(proto);
+    }
+
+    let mut auth_headers = HeaderMap::new();
+    if secret::add_workhorse_headers(&mut auth_headers, &state.secret).is_ok() {
+        for (name, value) in auth_headers.iter() {
+            if let Ok(v) = value.to_str() {
+                builder = builder.with_header(name.as_str(), v);
+            }
+        }
+    }
+
+    Ok(builder)
+}
+
+enum BackendWs {
+    Unix(WebSocketStream<tokio::net::UnixStream>),
+    Tcp(WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>),
+}
+
 pub async fn proxy_websocket(
     State(state): State<AppState>,
+    mut ws: WebSocketUpgrade,
     uri: Uri,
-    _headers: HeaderMap,
+    headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let ws_host = state.proxy.backend_url.host_str().unwrap_or("localhost").to_string();
-    let ws_port = state.proxy.backend_url.port().unwrap_or(80);
-    let ws_scheme = if state.proxy.backend_url.scheme() == "https" { "wss" } else { "ws" };
-    let ws_url = format!("{}://{}:{}{}", ws_scheme, ws_host, ws_port, uri.path());
+    let socket_path = state
+        .proxy
+        .cable_socket
+        .clone()
+        .or_else(|| state.proxy.auth_socket.clone());
+    let mut selected_protocol: Option<String> = None;
 
-    let (ws_stream, _) = connect_async(&ws_url).await.map_err(|e| {
-        tracing::error!("WebSocket connection failed: {}", e);
-        StatusCode::BAD_GATEWAY
-    })?;
+    let backend = if let Some(socket_path) = socket_path {
+        let stream = tokio::net::UnixStream::connect(&socket_path)
+            .await
+            .map_err(|e| {
+                tracing::error!("WebSocket unix connect {} failed: {}", socket_path, e);
+                StatusCode::BAD_GATEWAY
+            })?;
+        let authority = headers
+            .get("host")
+            .and_then(|v| v.to_str().ok())
+            .filter(|h| !h.is_empty())
+            .unwrap_or("localhost");
+        let request = build_websocket_request("ws", authority, &uri, &headers, &state)?;
+        let (stream, response) = client_async(request, stream).await.map_err(|e| {
+            tracing::error!("WebSocket unix handshake {} failed: {}", socket_path, e);
+            StatusCode::BAD_GATEWAY
+        })?;
+        selected_protocol = response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string());
+        BackendWs::Unix(stream)
+    } else {
+        let backend_url = &state.proxy.backend_url;
+        let ws_scheme = if backend_url.scheme() == "https" || backend_url.scheme() == "wss" {
+            "wss"
+        } else {
+            "ws"
+        };
+        let authority = match backend_url.port() {
+            Some(port) => format!(
+                "{}:{}",
+                backend_url.host_str().unwrap_or("localhost"),
+                port
+            ),
+            None => backend_url.host_str().unwrap_or("localhost").to_string(),
+        };
+        let request = build_websocket_request(ws_scheme, &authority, &uri, &headers, &state)?;
+        let (stream, response) = connect_async(request).await.map_err(|e| {
+            tracing::error!("WebSocket connection failed: {}", e);
+            StatusCode::BAD_GATEWAY
+        })?;
+        selected_protocol = response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string());
+        BackendWs::Tcp(stream)
+    };
 
-    let (ws_sender, ws_receiver) = ws_stream.split();
+    if let Some(protocol) = selected_protocol.filter(|p| !p.is_empty()) {
+        ws = ws.protocols([protocol]);
+    }
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(100);
+    Ok(ws.on_upgrade(move |client_socket| async move {
+        match backend {
+            BackendWs::Unix(stream) => run_websocket_bridge(client_socket, stream).await,
+            BackendWs::Tcp(stream) => run_websocket_bridge(client_socket, stream).await,
+        }
+    }))
+}
 
-    let tx_clone = tx.clone();
-    tokio::spawn(async move {
-        let mut ws_receiver = ws_receiver;
-        while let Some(msg) = ws_receiver.next().await {
-            match msg {
-                Ok(Message::Text(text)) => {
-                    if tx_clone.send(Message::Text(text)).await.is_err() {
-                        break;
+fn axum_to_backend_message(message: ClientMessage) -> Option<BackendMessage> {
+    match message {
+        ClientMessage::Text(text) => Some(BackendMessage::Text(text)),
+        ClientMessage::Binary(data) => Some(BackendMessage::Binary(data)),
+        ClientMessage::Ping(data) => Some(BackendMessage::Ping(data)),
+        ClientMessage::Pong(data) => Some(BackendMessage::Pong(data)),
+        ClientMessage::Close(frame) => Some(BackendMessage::Close(frame.map(|frame| {
+            BackendCloseFrame {
+                code: CloseCode::from(frame.code),
+                reason: frame.reason.into_owned().into(),
+            }
+        }))),
+    }
+}
+
+fn backend_to_axum_message(message: BackendMessage) -> Option<ClientMessage> {
+    match message {
+        BackendMessage::Text(text) => Some(ClientMessage::Text(text)),
+        BackendMessage::Binary(data) => Some(ClientMessage::Binary(data)),
+        BackendMessage::Ping(data) => Some(ClientMessage::Ping(data)),
+        BackendMessage::Pong(data) => Some(ClientMessage::Pong(data)),
+        BackendMessage::Close(frame) => Some(ClientMessage::Close(frame.map(|frame| {
+            axum::extract::ws::CloseFrame {
+                code: frame.code.into(),
+                reason: frame.reason.into_owned().into(),
+            }
+        }))),
+        BackendMessage::Frame(_) => None,
+    }
+}
+
+async fn run_websocket_bridge<S>(client_socket: WebSocket, backend_ws: WebSocketStream<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut client_sink, mut client_stream) = client_socket.split();
+    let (mut backend_sink, mut backend_stream) = backend_ws.split();
+
+    let mut client_to_backend = tokio::spawn(async move {
+        while let Some(message) = client_stream.next().await {
+            match message {
+                Ok(message) => {
+                    if let Some(message) = axum_to_backend_message(message) {
+                        if backend_sink.send(message).await.is_err() {
+                            break;
+                        }
                     }
                 }
-                Ok(Message::Binary(bin)) => {
-                    if tx_clone.send(Message::Binary(bin)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Ping(ping)) => {
-                    if tx_clone.send(Message::Ping(ping)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Pong(pong)) => {
-                    if tx_clone.send(Message::Pong(pong)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(Message::Close(_)) => {
-                    break;
-                }
-                Ok(_) => {}
-                Err(_) => {
-                    break;
-                }
+                Err(_) => break,
             }
         }
+        let _ = backend_sink.close().await;
     });
 
-    tokio::spawn(async move {
-        let mut ws_sender = ws_sender;
-        while let Some(msg) = rx.recv().await {
-            if ws_sender.send(msg).await.is_err() {
-                break;
+    let mut backend_to_client = tokio::spawn(async move {
+        while let Some(message) = backend_stream.next().await {
+            match message {
+                Ok(message) => {
+                    if let Some(message) = backend_to_axum_message(message) {
+                        if client_sink.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
             }
         }
+        let _ = client_sink.close().await;
     });
 
-    let mut response_headers = HeaderMap::new();
-    response_headers.insert("connection", "upgrade".parse().unwrap());
-    response_headers.insert("upgrade", "websocket".parse().unwrap());
-
-    Ok((StatusCode::SWITCHING_PROTOCOLS, response_headers, "").into_response())
+    tokio::select! {
+        _ = &mut client_to_backend => {
+            backend_to_client.abort();
+        }
+        _ = &mut backend_to_client => {
+            client_to_backend.abort();
+        }
+    }
 }
 
 fn is_git_url(path: &str) -> bool {
@@ -1975,6 +2137,41 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("content-encoding", HeaderValue::from_static(value));
         headers
+    }
+
+    #[test]
+    fn test_websocket_message_conversions_roundtrip() {
+        let text = ClientMessage::Text("hello".to_string());
+        let backend = axum_to_backend_message(text).unwrap();
+        assert_eq!(backend, BackendMessage::Text("hello".to_string()));
+        assert_eq!(
+            backend_to_axum_message(backend).unwrap(),
+            ClientMessage::Text("hello".to_string())
+        );
+
+        let binary = ClientMessage::Binary(vec![1, 2, 3]);
+        let backend = axum_to_backend_message(binary).unwrap();
+        assert_eq!(backend, BackendMessage::Binary(vec![1, 2, 3]));
+
+        let close = ClientMessage::Close(Some(axum::extract::ws::CloseFrame {
+            code: 1000,
+            reason: "bye".into(),
+        }));
+        let backend = axum_to_backend_message(close).unwrap();
+        match &backend {
+            BackendMessage::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), 1000);
+                assert_eq!(frame.reason.as_ref(), "bye");
+            }
+            other => panic!("unexpected close conversion: {:?}", other),
+        }
+        match backend_to_axum_message(backend).unwrap() {
+            ClientMessage::Close(Some(frame)) => {
+                assert_eq!(frame.code, 1000);
+                assert_eq!(frame.reason.as_ref(), "bye");
+            }
+            other => panic!("unexpected close conversion: {:?}", other),
+        }
     }
 
     #[test]
