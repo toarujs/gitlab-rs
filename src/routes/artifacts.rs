@@ -45,7 +45,9 @@ pub async fn handle_job_trace(
     let method = req.method().clone();
     if method == Method::GET || method == Method::HEAD {
         match crate::hotpath::trace::accelerate(&state, &req).await {
-            crate::hotpath::trace::AccelResult::Hit(resp) => return resp,
+            crate::hotpath::trace::AccelResult::Hit(resp) => {
+                return crate::hotpath::finalize_response(&state, req, resp).await
+            }
             crate::hotpath::trace::AccelResult::Fallback { reason, error } => {
                 tracing::warn!(
                     path_template = %crate::hotpath::TRACE_PATH_TEMPLATE,

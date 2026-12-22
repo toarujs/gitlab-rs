@@ -34,6 +34,7 @@ pub struct AppState {
     pub webp_converter: Arc<imageresizer::WebPConverter>,
     pub unix_client: Arc<proxy::UnixSocketClient>,
     pub hotpath: crate::hotpath::HotPathState,
+    pub version_honeypot: crate::version_honeypot::VersionHoneypot,
     pub redis: Option<crate::redis::RedisClient>,
     pub ci_long_polling: Duration,
 }
@@ -54,6 +55,7 @@ impl std::fmt::Debug for AppState {
             .field("secret", &"<secret>")
             .field("unix_client", &"<UnixSocketClient>")
             .field("hotpath", &self.hotpath)
+            .field("version_honeypot", &"<VersionHoneypot>")
             .field("redis", &self.redis.as_ref().map(|_| "<RedisClient>"))
             .field("ci_long_polling", &self.ci_long_polling)
             .finish()
@@ -76,18 +78,9 @@ pub struct VersionResponse {
 }
 
 pub async fn health_check() -> impl IntoResponse {
-    Json(HealthResponse {
-        status: "ok".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        git_sha: env!("GITLAB_RS_GIT_SHA").to_string(),
-        build_time: chrono::Utc::now().to_rfc3339(),
-    })
+    Json(crate::version_honeypot::health_response())
 }
 
 pub async fn version() -> impl IntoResponse {
-    Json(VersionResponse {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        git_sha: env!("GITLAB_RS_GIT_SHA").to_string(),
-        build_time: chrono::Utc::now().to_rfc3339(),
-    })
+    Json(crate::version_honeypot::version_response())
 }

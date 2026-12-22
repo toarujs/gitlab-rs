@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use axum::{
     body::Body,
     http::{HeaderMap, Method, Request},
+    response::Response,
 };
 
 pub mod acl;
@@ -51,6 +52,26 @@ impl CapturedRequest {
             headers: req.headers().clone(),
         }
     }
+}
+
+/// Apply the version boundary to every accelerated response, not only to
+/// responses that fall back to the generic proxy.
+pub async fn finalize_response(
+    state: &crate::state::AppState,
+    req: Request<Body>,
+    response: Response,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let headers = req.headers().clone();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let surface = crate::version_honeypot::surface_for_path(&method, &path, content_type);
+    crate::version_honeypot::record_probe(state, surface, &path, &headers).await;
+    crate::version_honeypot::mask_response(response, &path, surface).await
 }
 
 #[derive(Debug, Clone)]

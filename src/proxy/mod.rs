@@ -293,9 +293,16 @@ pub async fn proxy_handler(
         Err(status) => return Err(status),
     };
 
-    let result = proxy_request_streaming(State(state.clone()), method.clone(), uri, headers, body).await;
+    let result = proxy_request_streaming(
+        State(state.clone()),
+        method.clone(),
+        uri,
+        headers.clone(),
+        body,
+    )
+    .await;
 
-    match result {
+    let result = match result {
         Ok(mut response) => {
             let original_status = response.status();
 
@@ -379,8 +386,17 @@ pub async fn proxy_handler(
                 Ok(response)
             }
         }
-        other => other,
-    }
+        Err(status) => Err(status),
+    };
+    let response = result?;
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let surface = crate::version_honeypot::surface_for_path(&method, &path_str, content_type);
+    crate::version_honeypot::record_probe(&state, surface, &path_str, &headers).await;
+    Ok(crate::version_honeypot::mask_response(response, &path_str, surface).await)
 }
 
 /// Legacy proxy handler that accepts a string body (for backward compatibility)
@@ -674,13 +690,44 @@ async fn process_response_pipeline(
     if let Some(inject_response) =
         senddata::intercept_send_data(status, response_headers, "", &state.injecters).await
     {
-        return Ok(inject_response);
+        let surface = crate::version_honeypot::surface_for_path(
+            method,
+            uri.path(),
+            inject_response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or(""),
+        );
+        crate::version_honeypot::record_probe(state, surface, uri.path(), request_headers).await;
+        return Ok(
+            crate::version_honeypot::mask_response(inject_response, uri.path(), surface).await,
+        );
     }
 
     if let Some(sendfile_path) = response_headers.get(crate::headers::X_SENDFILE_HEADER) {
         if let Ok(path) = sendfile_path.to_str() {
             match crate::senddata::sendfile::stream_path(path, filtered.clone()).await {
-                Ok(resp) => return Ok(resp),
+                Ok(resp) => {
+                    let surface = crate::version_honeypot::surface_for_path(
+                        method,
+                        uri.path(),
+                        resp.headers()
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                    );
+                    crate::version_honeypot::record_probe(
+                        state,
+                        surface,
+                        uri.path(),
+                        request_headers,
+                    )
+                    .await;
+                    return Ok(
+                        crate::version_honeypot::mask_response(resp, uri.path(), surface).await,
+                    );
+                }
                 Err(err_status) => {
                     tracing::warn!(
                         path = %path,
@@ -794,7 +841,17 @@ async fn process_response_pipeline(
         );
     }
 
-    Ok((status, filtered, body_bytes).into_response())
+    let surface = crate::version_honeypot::surface_for_path(
+        method,
+        uri.path(),
+        filtered
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+    );
+    crate::version_honeypot::record_probe(state, surface, uri.path(), request_headers).await;
+    let response = (status, filtered, body_bytes).into_response();
+    Ok(crate::version_honeypot::mask_response(response, uri.path(), surface).await)
 }
 
 async fn proxy_via_tcp(

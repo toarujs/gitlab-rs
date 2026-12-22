@@ -113,7 +113,15 @@ pub async fn serve_static_file(
         response_headers.insert("vary", "Accept-Encoding".parse().unwrap());
 
         let response = (StatusCode::OK, response_headers, body).into_response();
-        return Ok(maybe_translate_nls(&path, &headers, response).await);
+        let response = maybe_translate_nls(&path, &headers, response).await;
+        let request_path = format!("/assets/{path}");
+        let surface = crate::version_honeypot::surface_for_path(
+            &axum::http::Method::GET,
+            &request_path,
+            content_type,
+        );
+        crate::version_honeypot::record_probe(&state, surface, &request_path, &headers).await;
+        return Ok(crate::version_honeypot::mask_response(response, &request_path, surface).await);
         }
     }
 
@@ -132,7 +140,15 @@ pub async fn serve_static_file(
     response_headers.insert("vary", "Accept-Encoding".parse().unwrap());
 
     let response = (StatusCode::OK, response_headers, body).into_response();
-    Ok(maybe_translate_nls(&path, &headers, response).await)
+    let response = maybe_translate_nls(&path, &headers, response).await;
+    let request_path = format!("/assets/{path}");
+    let surface = crate::version_honeypot::surface_for_path(
+        &axum::http::Method::GET,
+        &request_path,
+        content_type,
+    );
+    crate::version_honeypot::record_probe(&state, surface, &request_path, &headers).await;
+    Ok(crate::version_honeypot::mask_response(response, &request_path, surface).await)
 }
 
 /// Serve static files from public/-/<path> (e.g., /-/emojis, /-/pwa-icons).

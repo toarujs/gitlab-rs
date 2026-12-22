@@ -68,6 +68,8 @@ COPY --from=builder /build/docker/gitlab-rails-overrides/config/initializers/git
      /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_ci_i18n.rb
 COPY --from=builder /build/docker/gitlab-rails-overrides/config/initializers/gitlab_rs_invite_links.rb \
      /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_invite_links.rb
+COPY --from=builder /build/docker/gitlab-rails-overrides/config/initializers/gitlab_rs_version_panel.rb \
+     /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_version_panel.rb
 COPY --from=builder /build/docker/gitlab-rails-overrides/config/initializers/gitlab_rs_compress_history.rb \
      /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_compress_history.rb
 COPY --from=builder /build/docker/gitlab-rails-overrides/app/views/projects/_tree_content.html.haml \
@@ -84,6 +86,8 @@ COPY --from=builder /build/docker/gitlab-rails-overrides/app/views/gitlab_rs/inv
      /opt/gitlab/embedded/service/gitlab-rails/app/views/gitlab_rs/invite_links/show.html.haml
 COPY --from=builder /build/docker/gitlab-rails-overrides/public/gitlab-rs-invite-link.js \
      /opt/gitlab/embedded/service/gitlab-rails/public/gitlab-rs-invite-link.js
+COPY --from=builder /build/docker/gitlab-rails-overrides/public/gitlab-rs-version-panel.js \
+     /opt/gitlab/embedded/service/gitlab-rails/public/gitlab-rs-version-panel.js
 
 # 设置权限
 RUN chmod +x /opt/gitlab/embedded/bin/gitlab-workhorse && \

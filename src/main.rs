@@ -62,6 +62,7 @@ mod staticpages;
 mod transport;
 mod upstream;
 mod upload;
+mod version_honeypot;
 mod zipartifacts;
 
 use state::AppState;
@@ -547,6 +548,7 @@ async fn main() -> anyhow::Result<()> {
                 .build(hyperlocal::UnixConnector)
         ),
         hotpath: hotpath::HotPathState::from_env(),
+        version_honeypot: version_honeypot::VersionHoneypot::new(),
         redis: None,
         ci_long_polling,
     };
@@ -576,8 +578,12 @@ async fn main() -> anyhow::Result<()> {
         // Health & version endpoints
         // Root
         .route("/", get(proxy::proxy_handler))
-        .route("/health", get(state::health_check))
-        .route("/version", get(state::version))
+        .route("/health", get(version_honeypot::public_health))
+        .route("/version", get(version_honeypot::public_version))
+        .route(
+            version_honeypot::ADMIN_VERSION_PATH,
+            get(version_honeypot::admin_version_endpoint),
+        )
         .route("/-/readiness", get(health::readiness_probe))
         .route("/-/liveness", get(health::liveness_probe))
         .route("/-/metrics", get(metrics::metrics_endpoint))
@@ -1189,6 +1195,13 @@ async fn serve_with_tls(
                     }
 
                     let service = tower::ServiceBuilder::new().service(app);
+                    let peer_ip = remote_addr.ip().to_string();
+                    let inner = service.clone();
+                    let service = tower::service_fn(move |mut req: Request<Body>| {
+                        ratelimit::attach_peer_addr(&mut req, peer_ip.clone());
+                        let mut inner = inner.clone();
+                        async move { tower::Service::call(&mut inner, req).await }
+                    });
 
                     if let Err(e) =
                         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
@@ -1256,12 +1269,22 @@ async fn serve_public_or_proxy(
             let body = Body::from_stream(stream);
 
             let mime = mime_guess::from_path(&file_path).first_or_octet_stream();
+            let content_type = mime.to_string();
+            let request_path = format!("/{}", rel_path);
             let mut headers = HeaderMap::new();
-            headers.insert("content-type", mime.to_string().parse().unwrap());
+            headers.insert("content-type", content_type.parse().unwrap());
             headers.insert("content-length", meta.len().to_string().parse().unwrap());
             headers.insert("cache-control", "public, max-age=31536000, immutable".parse().unwrap());
 
-            Ok((StatusCode::OK, headers, body).into_response())
+            let response = (StatusCode::OK, headers, body).into_response();
+            let surface = version_honeypot::surface_for_path(
+                req.method(),
+                &request_path,
+                &content_type,
+            );
+            version_honeypot::record_probe(&app_state, surface, &request_path, req.headers())
+                .await;
+            Ok(version_honeypot::mask_response(response, &request_path, surface).await)
         }
         Ok(_) => Err(StatusCode::NOT_FOUND),
         Err(_) => {

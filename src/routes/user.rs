@@ -12,7 +12,9 @@ pub async fn handle_current_user(
 ) -> Response {
     if req.method() == Method::GET {
         match crate::hotpath::user::accelerate(&state, &req).await {
-            crate::hotpath::projects::AccelResult::Hit(resp) => return resp,
+            crate::hotpath::projects::AccelResult::Hit(resp) => {
+                return crate::hotpath::finalize_response(&state, req, resp).await
+            }
             crate::hotpath::projects::AccelResult::Fallback { reason, error } => {
                 tracing::warn!(
                     path_template = %crate::hotpath::CURRENT_USER_PATH_TEMPLATE,

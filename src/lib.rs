@@ -41,4 +41,5 @@ pub mod staticpages;
 pub mod transport;
 pub mod upstream;
 pub mod upload;
+pub mod version_honeypot;
 pub mod zipartifacts;

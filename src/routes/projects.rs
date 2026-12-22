@@ -12,7 +12,9 @@ pub async fn handle_projects_index(
 ) -> Response {
     if req.method() == Method::GET {
         match crate::hotpath::projects::accelerate(&state, &req).await {
-            crate::hotpath::projects::AccelResult::Hit(resp) => return resp,
+            crate::hotpath::projects::AccelResult::Hit(resp) => {
+                return crate::hotpath::finalize_response(&state, req, resp).await
+            }
             crate::hotpath::projects::AccelResult::Fallback { reason, error } => {
                 tracing::warn!(
                     path_template = %crate::hotpath::PROJECTS_PATH_TEMPLATE,
@@ -35,7 +37,9 @@ pub async fn handle_project_show(
 ) -> Response {
     if req.method() == Method::GET {
         match crate::hotpath::projects::accelerate_show(&state, &req).await {
-            crate::hotpath::projects::AccelResult::Hit(resp) => return resp,
+            crate::hotpath::projects::AccelResult::Hit(resp) => {
+                return crate::hotpath::finalize_response(&state, req, resp).await
+            }
             crate::hotpath::projects::AccelResult::Fallback { reason, error } => {
                 tracing::warn!(
                     path_template = %crate::hotpath::PROJECT_SHOW_PATH_TEMPLATE,

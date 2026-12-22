@@ -158,7 +158,9 @@ pub async fn handle_repository_commits(
 ) -> Response {
     if req.method() == Method::GET {
         match crate::hotpath::repo::accelerate(&state, &req).await {
-            crate::hotpath::repo::AccelResult::Hit(resp) => return resp,
+            crate::hotpath::repo::AccelResult::Hit(resp) => {
+                return crate::hotpath::finalize_response(&state, req, resp).await
+            }
             crate::hotpath::repo::AccelResult::Fallback { reason, error } => {
                 tracing::warn!(
                     path_template = %if req.uri().path().contains("/repository/commits/") {
@@ -186,7 +188,9 @@ pub async fn handle_repository_tree(
     req: Request<Body>,
 ) -> Response {
     match crate::hotpath::repo::accelerate(&state, &req).await {
-        crate::hotpath::repo::AccelResult::Hit(resp) => return resp,
+        crate::hotpath::repo::AccelResult::Hit(resp) => {
+            return crate::hotpath::finalize_response(&state, req, resp).await
+        }
         crate::hotpath::repo::AccelResult::Fallback { reason, error } => {
             tracing::warn!(
                 path_template = %crate::hotpath::TREE_PATH_TEMPLATE,
@@ -207,7 +211,9 @@ pub async fn handle_repository_branches(
     req: Request<Body>,
 ) -> Response {
     match crate::hotpath::repo::accelerate(&state, &req).await {
-        crate::hotpath::repo::AccelResult::Hit(resp) => return resp,
+        crate::hotpath::repo::AccelResult::Hit(resp) => {
+            return crate::hotpath::finalize_response(&state, req, resp).await
+        }
         crate::hotpath::repo::AccelResult::Fallback { reason, error } => {
             tracing::warn!(
                 path_template = %crate::hotpath::BRANCHES_PATH_TEMPLATE,
@@ -228,7 +234,9 @@ pub async fn handle_repository_tags(
     req: Request<Body>,
 ) -> Response {
     match crate::hotpath::repo::accelerate(&state, &req).await {
-        crate::hotpath::repo::AccelResult::Hit(resp) => return resp,
+        crate::hotpath::repo::AccelResult::Hit(resp) => {
+            return crate::hotpath::finalize_response(&state, req, resp).await
+        }
         crate::hotpath::repo::AccelResult::Fallback { reason, error } => {
             tracing::warn!(
                 path_template = %crate::hotpath::TAGS_PATH_TEMPLATE,
@@ -249,7 +257,9 @@ pub async fn handle_repository_archive(
     req: Request<Body>,
 ) -> Response {
     match crate::hotpath::repo::accelerate(&state, &req).await {
-        crate::hotpath::repo::AccelResult::Hit(resp) => return resp,
+        crate::hotpath::repo::AccelResult::Hit(resp) => {
+            return crate::hotpath::finalize_response(&state, req, resp).await
+        }
         crate::hotpath::repo::AccelResult::Fallback { reason, error } => {
             tracing::warn!(
                 path_template = %crate::hotpath::ARCHIVE_PATH_TEMPLATE,
@@ -272,7 +282,9 @@ pub async fn handle_repository_files(
     let method = req.method().clone();
     if method == Method::GET || method == Method::HEAD {
         match crate::hotpath::files::accelerate(&state, &req).await {
-            crate::hotpath::files::AccelResult::Hit(resp) => return resp,
+            crate::hotpath::files::AccelResult::Hit(resp) => {
+                return crate::hotpath::finalize_response(&state, req, resp).await
+            }
             crate::hotpath::files::AccelResult::Fallback { reason, error } => {
                 tracing::warn!(
                     path_template = %crate::hotpath::FILES_PATH_TEMPLATE,

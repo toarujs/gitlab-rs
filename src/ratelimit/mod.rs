@@ -94,9 +94,10 @@ pub async fn rate_limit_middleware(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     _headers: HeaderMap,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    attach_peer_addr(&mut request, addr.ip().to_string());
     if let Some(rate_limiter) = &state.rate_limit {
         let client_ip = addr.ip().to_string();
         if !rate_limiter.check_rate_limit(&client_ip).await {
@@ -106,4 +107,12 @@ pub async fn rate_limit_middleware(
 
     let response = next.run(request).await;
     Ok(response)
+}
+
+pub fn attach_peer_addr(request: &mut axum::extract::Request, addr: String) {
+    if let Ok(value) = addr.parse() {
+        request
+            .headers_mut()
+            .insert(crate::version_honeypot::CLIENT_ADDR_HEADER, value);
+    }
 }

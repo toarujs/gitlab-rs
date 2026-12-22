@@ -17,6 +17,7 @@ pub struct MetricsState {
     pub git_operations_total: IntCounter,
     pub hotpath_duration_seconds: HistogramVec,
     pub hotpath_result_total: IntCounterVec,
+    pub version_probe_total: IntCounterVec,
     hotpath_windows: Arc<Mutex<HotPathWindows>>,
 }
 
@@ -70,6 +71,15 @@ impl MetricsState {
         )
         .unwrap();
 
+        let version_probe_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "gitlab_rs_version_probe_total",
+                "Requests to version-bearing surfaces",
+            ),
+            &["surface"],
+        )
+        .unwrap();
+
         registry
             .register(Box::new(http_requests_total.clone()))
             .unwrap();
@@ -94,6 +104,9 @@ impl MetricsState {
         registry
             .register(Box::new(hotpath_result_total.clone()))
             .unwrap();
+        registry
+            .register(Box::new(version_probe_total.clone()))
+            .unwrap();
 
         Self {
             registry,
@@ -105,6 +118,7 @@ impl MetricsState {
             git_operations_total,
             hotpath_duration_seconds,
             hotpath_result_total,
+            version_probe_total,
             hotpath_windows: Arc::new(Mutex::new(HotPathWindows::default())),
         }
     }
@@ -129,6 +143,10 @@ impl MetricsState {
 
     pub fn record_git_operation(&self) {
         self.git_operations_total.inc();
+    }
+
+    pub fn record_version_probe(&self, surface: &str) {
+        self.version_probe_total.with_label_values(&[surface]).inc();
     }
 
     /// Record a Puma-proxied request. Histogram is only observed for hot templates.
