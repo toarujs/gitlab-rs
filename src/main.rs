@@ -1200,6 +1200,8 @@ async fn serve_with_tls(
                     let service = tower::service_fn(
                         move |req: hyper::Request<hyper::body::Incoming>| {
                             let mut req = req.map(Body::new);
+                            req.extensions_mut()
+                                .insert(axum::extract::ConnectInfo(remote_addr));
                             ratelimit::attach_peer_addr(&mut req, peer_ip.clone());
                             let mut inner = inner.clone();
                             async move { tower::Service::call(&mut inner, req).await }
