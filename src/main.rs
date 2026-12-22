@@ -1197,11 +1197,14 @@ async fn serve_with_tls(
                     let service = tower::ServiceBuilder::new().service(app);
                     let peer_ip = remote_addr.ip().to_string();
                     let inner = service.clone();
-                    let service = tower::service_fn(move |mut req: Request<Body>| {
-                        ratelimit::attach_peer_addr(&mut req, peer_ip.clone());
-                        let mut inner = inner.clone();
-                        async move { tower::Service::call(&mut inner, req).await }
-                    });
+                    let service = tower::service_fn(
+                        move |req: hyper::Request<hyper::body::Incoming>| {
+                            let mut req = req.map(Body::new);
+                            ratelimit::attach_peer_addr(&mut req, peer_ip.clone());
+                            let mut inner = inner.clone();
+                            async move { tower::Service::call(&mut inner, req).await }
+                        },
+                    );
 
                     if let Err(e) =
                         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
