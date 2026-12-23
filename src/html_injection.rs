@@ -4,6 +4,8 @@ use http_body_util::BodyExt;
 use regex::Regex;
 use std::sync::OnceLock;
 
+use crate::device_detection::DeviceClass;
+
 pub const LANG_SWITCHER_CSS: &str = r#"
 #lang-switcher{position:fixed;bottom:20px;right:20px;z-index:2147483646;pointer-events:auto;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
 #lang-switcher .lang-btn{display:flex;align-items:center;gap:6px;padding:8px 14px;background:#fff;border:1px solid #dcdcde;border-radius:8px;cursor:pointer;font-size:14px;color:#333;box-shadow:0 2px 8px rgba(0,0,0,.12);transition:all .2s}
@@ -56,11 +58,12 @@ var cur='';
 var m=c.match(/(?:^|;\s*)gitlab_device=([^;]*)/);
 if(m)cur=m[1];
 var target=(vpw<768)?'mobile':(vpw<1024)?'tablet':'desktop';
+var server='__SERVER_DEVICE__';
 if(target!==cur){
 var dt=new Date();
 dt.setTime(dt.getTime()+2592000000);
 d.cookie='gitlab_device='+target+';path=/;max-age=2592000;samesite=lax';
-w.location.reload();
+if(target!==server)w.location.reload();
 }
 })();"#;
 
@@ -284,7 +287,11 @@ pub fn deprioritize_login_lowvalue(html: &str) -> String {
         .to_string()
 }
 
-pub async fn inject_into_response(path: &str, response: Response) -> Response {
+pub async fn inject_into_response(
+    path: &str,
+    device: DeviceClass,
+    response: Response,
+) -> Response {
     let (parts, body) = response.into_parts();
     let content_type = parts.headers
         .get("content-type")
@@ -311,7 +318,7 @@ pub async fn inject_into_response(path: &str, response: Response) -> Response {
         Err(_) => return Response::from_parts(parts, Body::from(body_bytes)),
     };
 
-    let injected = inject_mobile_html(html_str);
+    let injected = inject_mobile_html(html_str, device);
     let injected = inject_lang_data(&injected);
     let injected = optimize_resources(&injected);
     let injected = if is_login_page(path) {
@@ -328,13 +335,6 @@ pub async fn inject_into_response(path: &str, response: Response) -> Response {
     );
     new_parts.headers.remove("content-encoding");
     new_parts.headers.remove("transfer-encoding");
-
-    // Preload only the styled mobile sheet; the previous `/assets/application.css`
-    // hint pointed at a non-hashed path that 404s and wasted a request slot.
-    new_parts.headers.insert(
-        "link",
-        "</-/mobile.css>; rel=preload; as=style".parse().unwrap(),
-    );
 
     Response::from_parts(new_parts, Body::from(injected))
 }
@@ -357,7 +357,7 @@ pub fn inject_lang_data(html: &str) -> String {
     injected
 }
 
-pub fn inject_mobile_html(html: &str) -> String {
+pub fn inject_mobile_html(html: &str, device: DeviceClass) -> String {
     if !html.contains("</head>") {
         return html.to_string();
     }
@@ -373,24 +373,14 @@ pub fn inject_mobile_html(html: &str) -> String {
             );
         }
 
-        injected.push_str(
-            "<link rel=\"stylesheet\" href=\"/-/mobile.css\" media=\"screen and (max-width:767px)\">\n",
-        );
-
-        injected.push_str(
-            "<link rel=\"preconnect\" href=\"/\" crossorigin>\n",
-        );
-
-        injected.push_str(
-            "<link rel=\"dns-prefetch\" href=\"//cdn.jsdelivr.net\">\n",
-        );
-
-        injected.push_str(
-            "<link rel=\"preload\" as=\"style\" href=\"/-/mobile.css\">\n",
-        );
+        if device.is_mobile_or_tablet() {
+            injected.push_str(
+                "<link rel=\"stylesheet\" href=\"/-/mobile.css\" media=\"screen and (max-width:767px)\">\n",
+            );
+        }
 
         injected.push_str("<script>");
-        injected.push_str(VIEWPORT_RECHECK_JS);
+        injected.push_str(&VIEWPORT_RECHECK_JS.replace("__SERVER_DEVICE__", device.as_str()));
         injected.push_str("</script>\n");
 
         injected.push_str("<script>");
@@ -445,31 +435,32 @@ mod tests {
     #[test]
     fn test_inject_viewport_and_css() {
         let html = "<!DOCTYPE html><html><head><title>Test</title></head><body></body></html>";
-        let result = inject_mobile_html(html);
+        let result = inject_mobile_html(html, DeviceClass::Mobile);
         assert!(result.contains("name=\"viewport\""));
         assert!(result.contains("/-/mobile.css"));
         assert!(result.contains("gitlab_device="));
     }
 
     #[test]
-    fn test_inject_preload_and_prefetch() {
+    fn test_inject_recheck_without_extra_hints() {
         let html = "<!DOCTYPE html><html><head></head><body></body></html>";
-        let result = inject_mobile_html(html);
-        assert!(result.contains("rel=\"preload\""));
-        assert!(result.contains("rel=\"dns-prefetch\""));
+        let result = inject_mobile_html(html, DeviceClass::Desktop);
+        assert!(result.contains("gitlab_device="));
+        assert!(!result.contains("rel=\"preload\""));
+        assert!(!result.contains("rel=\"dns-prefetch\""));
     }
 
     #[test]
     fn test_inject_no_duplicate_viewport() {
         let html = "<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width\"><title>Test</title></head><body></body></html>";
-        let result = inject_mobile_html(html);
+        let result = inject_mobile_html(html, DeviceClass::Mobile);
         assert_eq!(result.matches("name=\"viewport\"").count(), 1);
     }
 
     #[test]
     fn test_inject_lazy_images() {
         let html = "<!DOCTYPE html><html><head></head><body><img src=\"a.png\"><img src=\"b.png\"></body></html>";
-        let result = inject_mobile_html(html);
+        let result = inject_mobile_html(html, DeviceClass::Desktop);
         assert!(result.contains("loading=\"lazy\""));
         assert!(result.contains("decoding=\"async\""));
         assert_eq!(result.matches("loading=\"lazy\"").count(), 2);
@@ -478,28 +469,28 @@ mod tests {
     #[test]
     fn test_defer_external_scripts() {
         let html = r#"<!DOCTYPE html><html><head></head><body><script src="/assets/foo.js"></script></body></html>"#;
-        let result = inject_mobile_html(html);
+        let result = inject_mobile_html(html, DeviceClass::Desktop);
         assert!(result.contains("src=\"/assets/foo.js\" defer"));
     }
 
     #[test]
     fn test_no_defer_rails_ujs() {
         let html = r#"<!DOCTYPE html><html><head></head><body><script src="/assets/rails-ujs.js"></script></body></html>"#;
-        let result = inject_mobile_html(html);
+        let result = inject_mobile_html(html, DeviceClass::Desktop);
         assert!(!result.contains("defer"));
     }
 
     #[test]
     fn test_no_defer_module_scripts() {
         let html = r#"<!DOCTYPE html><html><head></head><body><script type="module" src="/app.js"></script></body></html>"#;
-        let result = inject_mobile_html(html);
+        let result = inject_mobile_html(html, DeviceClass::Desktop);
         assert!(!result.contains("defer"));
     }
 
     #[test]
     fn test_no_head_tag() {
         let html = "<html><body>no head</body></html>";
-        let result = inject_mobile_html(html);
+        let result = inject_mobile_html(html, DeviceClass::Desktop);
         assert_eq!(result, html);
     }
 
@@ -514,7 +505,7 @@ mod tests {
     #[test]
     fn test_strip_official_version_check_url() {
         let html = r#"<!DOCTYPE html><html><head></head><body><img src="https://version.gitlab.com/check.svg"></body></html>"#;
-        let result = inject_mobile_html(html);
+        let result = inject_mobile_html(html, DeviceClass::Desktop);
         assert!(!result.contains("https://version.gitlab.com/check.svg"));
         assert!(result.contains("whats-new-notification"));
     }
@@ -522,9 +513,21 @@ mod tests {
     #[test]
     fn test_unescape_html_entities_js_injected() {
         let html = "<!DOCTYPE html><html><head></head><body></body></html>";
-        let result = inject_mobile_html(html);
+        let result = inject_mobile_html(html, DeviceClass::Desktop);
         assert!(result.contains("&quot;"));
         assert!(result.contains("位指派人"));
+    }
+
+    #[test]
+    fn test_mobile_assets_only_for_mobile_devices() {
+        let html = "<!DOCTYPE html><html><head></head><body></body></html>";
+        let desktop = inject_mobile_html(html, DeviceClass::Desktop);
+        assert!(!desktop.contains("/-/mobile.css"));
+        assert!(desktop.contains("var server='desktop'"));
+
+        let mobile = inject_mobile_html(html, DeviceClass::Mobile);
+        assert!(mobile.contains("/-/mobile.css"));
+        assert!(mobile.contains("var server='mobile'"));
     }
 
     #[test]

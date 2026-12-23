@@ -264,8 +264,12 @@ pub async fn proxy_handler(
     State(state): State<AppState>,
     req: axum::http::Request<Body>,
 ) -> Result<Response, StatusCode> {
-    let device = req.extensions().get::<crate::device_detection::DeviceClass>().copied();
-    let is_mobile = device.map(|d| d.is_mobile_or_tablet()).unwrap_or(false);
+    let device = req
+        .extensions()
+        .get::<crate::device_detection::DeviceClass>()
+        .copied()
+        .unwrap_or(crate::device_detection::DeviceClass::Desktop);
+    let is_mobile = device.is_mobile_or_tablet();
 
     let (parts, body) = req.into_parts();
     let method = parts.method.clone();
@@ -349,7 +353,7 @@ pub async fn proxy_handler(
 
             if content_type.contains("text/html") {
                 let new_response =
-                    crate::html_injection::inject_into_response(&path_str, response).await;
+                    crate::html_injection::inject_into_response(&path_str, device, response).await;
                 tracing::info!(
                     method = %method_str,
                     path = %path_str,
