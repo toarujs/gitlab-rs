@@ -107,7 +107,7 @@ prost-types = "0.13"
 tokio-stream = { version = "0.1", features = ["net"] }
 
 # ZIP archive support (for CI artifacts)
-zip = { version = "0.6", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
 tonic-build = "0.12"

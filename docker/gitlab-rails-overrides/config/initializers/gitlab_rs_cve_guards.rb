@@ -4,6 +4,8 @@
 # (CVE-2026-85706 class) and cap untrusted CI regex length
 # (CVE-2026-89078 / 93577 class). Org-mode highlighting is served as
 # escaped plaintext (CVE-2026-110264 class) until CE 19.3.6+ Ruby/Onigmo.
+# CVE-2026-151084: harden Rails ExifTool argv (Struct=0, path --) until
+# CE 19.6.4 / exiftool 13.68. Rust Workhorse does not exec exiftool.
 
 module GitlabRsUploadedFilePathGuard
   ALLOWED_PREFIXES = %w[
@@ -67,6 +69,69 @@ module GitlabRsOrgHighlightGuard
   end
 end
 
+# CVE-2026-151084: tagsFromFile enables Struct by default. Disable it and
+# keep the file path after `--` so it cannot be parsed as an option.
+module GitlabRsExifToolArgGuard
+  def exec_remove_exif!(path)
+    prestrip = gitlab_rs_harden_exiftool_argv(['exiftool', '-IPTC=', '-XMP=', path])
+    output, status = Gitlab::Popen.popen(prestrip)
+
+    if status != 0
+      signature = Gitlab::Sanitizers::Exif::OFFSET_READ_ERROR_SIGNATURE
+      unless output.to_s.include?(signature)
+        raise "exiftool return code is #{status}: #{output}"
+      end
+
+      if defined?(Labkit::Fields)
+        logger.warn(
+          Labkit::Fields::ERROR_MESSAGE => output,
+          Labkit::Fields::LOG_MESSAGE => 'exif prestrip failed, falling back to full strip'
+        )
+      else
+        logger.warn("exif prestrip failed, falling back to full strip: #{output}")
+      end
+      run_exiftool!(['exiftool', '-all=', path])
+    else
+      exclude = Gitlab::Sanitizers::Exif::EXCLUDE_PARAMS
+      run_exiftool!(['exiftool', '-all=', '-tagsFromFile', '@', *exclude, path])
+    end
+
+    raise 'size of file is 0' if File.size(path) == 0
+
+    old_path = "#{path}_original"
+    raise 'size of sanitized file is same as original size' if File.size(path) == File.size(old_path)
+  end
+
+  def run_exiftool!(cmd)
+    argv = gitlab_rs_harden_exiftool_argv(cmd)
+    output, status = Gitlab::Popen.popen(argv)
+    return if status == 0
+
+    raise "exiftool return code is #{status}: #{output}"
+  end
+
+  def gitlab_rs_harden_exiftool_argv(cmd)
+    argv = Array(cmd).map(&:to_s)
+    raise ArgumentError, 'gitlab-rs exiftool argv empty' if argv.empty?
+
+    binary = File.basename(argv.first)
+    unless binary == 'exiftool'
+      raise ArgumentError, "gitlab-rs exiftool guard [REFUSING_NON_EXIFTOOL]: #{binary}"
+    end
+
+    unless argv.each_cons(2).any? { |flag, value| flag == '-api' && value == 'Struct=0' }
+      argv = [argv.first, '-api', 'Struct=0', *argv.drop(1)]
+    end
+
+    unless argv.include?('--')
+      path = argv.pop
+      argv += ['--', path]
+    end
+
+    argv
+  end
+end
+
 def gitlab_rs_disable_rouge_org_lexer!
   return unless defined?(Rouge::Lexers::Org)
 
@@ -85,6 +150,10 @@ Rails.application.config.to_prepare do
 
   if defined?(Gitlab::Highlight) && Gitlab::Highlight.respond_to?(:highlight)
     Gitlab::Highlight.singleton_class.prepend(GitlabRsOrgHighlightGuard)
+  end
+
+  if defined?(Gitlab::Sanitizers::Exif)
+    Gitlab::Sanitizers::Exif.prepend(GitlabRsExifToolArgGuard)
   end
 
   gitlab_rs_disable_rouge_org_lexer!

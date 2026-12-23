@@ -97,6 +97,36 @@ mod tests {
         assert_eq!(decode_entry(&encoded).unwrap(), path);
     }
 
+    #[test]
+    fn reads_deflated_entry_by_name() {
+        use std::io::Write;
+
+        let zip_path = std::env::temp_dir().join(format!(
+            "gitlab-rs-art-{}-{}.zip",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let file = std::fs::File::create(&zip_path).expect("create zip");
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("out.txt", opts).expect("start_file");
+            zip.write_all(b"hello-artifact").expect("write entry");
+            zip.finish().expect("finish zip");
+        }
+
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(&zip_path).expect("open zip")).expect("read zip");
+        let mut entry = archive.by_name("out.txt").expect("by_name");
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).expect("read entry");
+        assert_eq!(data, b"hello-artifact");
+    }
+
     fn base64_wrapped(value: &str) -> String {
         let encoded = BASE64_STANDARD.encode(value);
         let mut out = String::new();

@@ -4,6 +4,8 @@
 //! client-injected send-data headers. CI regex RCE (CVE-2026-89078 / 93577)
 //! lives in Rails/Onigmo and still needs CE 19.3.6+ (patched Ruby) for the
 //! native engine. Companion overlays cover Org-mode highlighting.
+//! CVE-2026-151084 (ExifTool tag-copy eval) is Rails-side: this binary never
+//! execs exiftool. Overlay `gitlab_rs_cve_guards.rb` hardens sanitizer argv.
 
 use axum::{
     body::Body,
