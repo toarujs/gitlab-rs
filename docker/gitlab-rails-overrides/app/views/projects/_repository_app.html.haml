@@ -1,0 +1,6 @@
+- blob = local_assigns[:blob]
+
+= render 'projects/compress_history_mount', project: project
+
+#js-repository-app{ data: vue_repository_app_data(project, repository, ref, ref_type, blob: blob) }
+  = gl_loading_icon(size: 'md')

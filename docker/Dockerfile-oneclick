@@ -74,6 +74,8 @@ COPY --from=builder /build/docker/gitlab-rails-overrides/config/initializers/git
      /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_compress_history.rb
 COPY --from=builder /build/docker/gitlab-rails-overrides/app/views/projects/_tree_content.html.haml \
      /opt/gitlab/embedded/service/gitlab-rails/app/views/projects/_tree_content.html.haml
+COPY --from=builder /build/docker/gitlab-rails-overrides/app/views/projects/_repository_app.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/projects/_repository_app.html.haml
 COPY --from=builder /build/docker/gitlab-rails-overrides/app/views/projects/_compress_history_mount.html.haml \
      /opt/gitlab/embedded/service/gitlab-rails/app/views/projects/_compress_history_mount.html.haml
 COPY --from=builder /build/docker/gitlab-rails-overrides/app/views/projects/blob/_blob.html.haml \
@@ -82,6 +84,8 @@ COPY --from=builder /build/docker/gitlab-rails-overrides/public/gitlab-rs-compre
      /opt/gitlab/embedded/service/gitlab-rails/public/gitlab-rs-compress-history.js
 COPY --from=builder /build/docker/gitlab-rails-overrides/app/views/admin/users/_form.html.haml \
      /opt/gitlab/embedded/service/gitlab-rails/app/views/admin/users/_form.html.haml
+COPY --from=builder /build/docker/gitlab-rails-overrides/app/views/admin/application_settings/_signup.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/admin/application_settings/_signup.html.haml
 COPY --from=builder /build/docker/gitlab-rails-overrides/app/views/gitlab_rs/invite_links/show.html.haml \
      /opt/gitlab/embedded/service/gitlab-rails/app/views/gitlab_rs/invite_links/show.html.haml
 COPY --from=builder /build/docker/gitlab-rails-overrides/public/gitlab-rs-invite-link.js \

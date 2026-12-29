@@ -292,15 +292,16 @@
 
   function boot() {
     tryInsert();
-    var header = document.getElementById('js-repository-blob-header-app');
-    if (!header || header.dataset.gitlabRsObserved === '1') {
+    var target = document.getElementById('js-repository-blob-header-app') ||
+      document.getElementById('js-repository-app');
+    if (!target || target.dataset.gitlabRsObserved === '1') {
       return;
     }
-    header.dataset.gitlabRsObserved = '1';
+    target.dataset.gitlabRsObserved = '1';
     var obs = new MutationObserver(function () {
       tryInsert();
     });
-    obs.observe(header, { childList: true, subtree: true });
+    obs.observe(target, { childList: true, subtree: true });
   }
 
   if (document.readyState === 'loading') {

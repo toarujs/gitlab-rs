@@ -4,7 +4,7 @@
 - if project.forked?
   #js-fork-info{ data: vue_fork_divergence_data(project, ref) }
 
-.gl-bg-subtle.gl-border.gl-rounded-lg.gl-overflow-clip
+.project-last-commit.gl-bg-subtle.gl-border.gl-rounded-lg.gl-overflow-clip
   #js-last-commit.gl-flex.gl-items-center.gl-justify-center.gl-m-auto{ data: {ref_type: ref_type.to_s, history_link: project_commits_path(project, ref)} }
     .gl-flex.gl-grow.gl-items-center.gl-gap-3.gl-p-4{ aria: { hidden: 'true' } }
       .gl-animate-skeleton-loader.gl-h-7.gl-w-7.gl-shrink-0.gl-rounded-full

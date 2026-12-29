@@ -121,7 +121,7 @@
           - c.with_body do
             %ul.content-list
               %li.form-group.gl-form-group
-                = f.label :linkedin
+                = f.label :linkedin, s_('Profiles|LinkedIn')
                 = f.text_field :linkedin,
                   class: 'gl-form-input form-control gl-md-form-input-lg',
                   placeholder: "profilename"
@@ -134,7 +134,7 @@
                 - external_accounts_docs_link = safe_format(s_('Profiles|Your Discord user ID.'))
                 - min_discord_length = 17
                 - max_discord_length = 20
-                = f.label :discord
+                = f.label :discord, s_('Profiles|Discord')
                 = f.text_field :discord,
                   class: 'gl-form-input form-control gl-md-form-input-lg js-validate-length',
                   placeholder: s_("Profiles|User ID"),
@@ -146,10 +146,10 @@
                 .form-text.gl-text-subtle
                   = external_accounts_docs_link
               %li.form-group.gl-form-group
-                = f.label :bluesky
+                = f.label :bluesky, s_('Profiles|Bluesky')
                 = f.text_field :bluesky, class: 'gl-form-input form-control gl-md-form-input-lg', placeholder: "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
               %li.form-group.gl-form-group
-                = f.label :mastodon
+                = f.label :mastodon, s_('Profiles|Mastodon')
                 = f.text_field :mastodon, class: 'gl-form-input form-control gl-md-form-input-lg', placeholder: "@username@server_name"
               %li.form-group.gl-form-group
                 = f.label :github, s_('Profiles|GitHub')
@@ -168,18 +168,24 @@
             = f.gitlab_ui_checkbox_component :include_private_contributions,
               s_('Profiles|Include private contributions on your profile'),
               help_text: s_("Profiles|Choose to show contributions of private projects on your public profile without any project, repository or organization information.")
+          - if Feature.enabled?(:personal_agents, @user)
+            %fieldset.form-group.gl-form-group
+              %legend.col-form-label
+                = s_("Profiles|Agent contributions")
+              = f.gitlab_ui_checkbox_component :include_agent_contributions,
+                s_("Profiles|Include your agents' contributions on your profile"),
+                help_text: s_("Profiles|Your agents' contributions always show on their own profiles. Choose to also show them in your activity.")
           %fieldset.form-group.gl-form-group.gl-mb-0
             %legend.col-form-label
               = s_("Profiles|Achievements")
             = f.gitlab_ui_checkbox_component :achievements_enabled,
               s_('Profiles|Notify me when I am awarded an achievement'),
               help_text: s_('Profiles|Achievements you are awarded stay hidden until you accept them. Uncheck to stop receiving award notification emails.')
-          - if current_user&.admin?
-            %fieldset.form-group.gl-form-group.gl-mb-0
-              %legend.col-form-label
-                = s_('Profiles|System version')
-              = gitlab_rs_version_panel
 
+          %fieldset.form-group.gl-form-group.gl-mb-0
+            %legend.col-form-label
+              = s_('Profiles|System version')
+            = gitlab_rs_version_panel
     .js-hide-when-nothing-matches-search.settings-sticky-footer
       = f.submit s_("Profiles|Update profile settings"), class: 'gl-mr-3 js-password-prompt-btn', pajamas_button: true
       = render Pajamas::ButtonComponent.new(href: user_path(current_user)) do
@@ -187,7 +193,7 @@
 
   #password-prompt-modal
 
-  .modal.modal-profile-crop{ data: { cropper_css_path: ActionController::Base.helpers.stylesheet_path('lazy_bundles/cropper.css') } }
+  .modal.modal-profile-crop{ data: { cropper_css_path: universal_path_to_stylesheet('lazy_bundles/cropper') } }
     .modal-dialog
       .modal-content
         .modal-header

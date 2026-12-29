@@ -2,6 +2,8 @@
 
 #js-signup-form{ data: signup_form_data }
 
+= render_if_exists 'admin/application_settings/sms_cost_restricted_dial_codes'
+
 - invite_settings = GitlabRs::InviteLinks.settings
 = form_tag general_admin_application_settings_path(anchor: 'js-signup-settings'), method: :patch, class: 'gl-mt-5 fieldset-form' do
   = hidden_field_tag :authenticity_token, form_authenticity_token

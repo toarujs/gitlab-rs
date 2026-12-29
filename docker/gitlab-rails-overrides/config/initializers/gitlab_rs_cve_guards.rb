@@ -71,8 +71,14 @@ end
 
 # CVE-2026-151084: tagsFromFile enables Struct by default. Disable it and
 # keep the file path after `--` so it cannot be parsed as an option.
+# On CE 19.7.0+ the upstream exec_remove_exif! already uses `-api struct=0`
+# and adds a gitlab-exif-strip feature-flagged path, so we keep the upstream
+# control flow and only harden the argv passed to exiftool.
 module GitlabRsExifToolArgGuard
   def exec_remove_exif!(path)
+    exif_strip_path = gitlab_exif_strip_path
+    return exec_gitlab_exif_strip!(exif_strip_path, path) if exif_strip_path
+
     prestrip = gitlab_rs_harden_exiftool_argv(['exiftool', '-IPTC=', '-XMP=', path])
     output, status = Gitlab::Popen.popen(prestrip)
 
