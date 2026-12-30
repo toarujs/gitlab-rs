@@ -1,7 +1,10 @@
 # =============================================================================
 # Stage 1: Clone repo and build Rust binary
 # =============================================================================
-ARG GITLAB_CE_VERSION=19.3.6-ce.0
+ARG GITLAB_CE_VERSION=19.7.0-ce.0
+# Base image providing runtime libs and brotli when build egress to distro
+# mirrors is unavailable. Override with --build-arg TOOLS_IMAGE=... if needed.
+ARG TOOLS_IMAGE=toarujs/gitlab_rs_test:19.3.10-novpush12
 FROM rust:1.91-bookworm AS builder
 
 ARG REPO_URL=https://github.com/toarujs/gitlab-rs.git
@@ -31,14 +34,35 @@ RUN cargo build --release && \
     cp target/release/gitlab-workhorse-rs /build/gitlab-workhorse-rs
 
 # =============================================================================
+# Stage 1b: Collect runtime libs and brotli without apt egress
+# =============================================================================
+FROM ${TOOLS_IMAGE} AS tools
+RUN mkdir -p /out/lib \
+ && cp -L /lib/x86_64-linux-gnu/libwebp.so.7 /out/lib/libwebp.so.7 \
+ && cp -L /lib/x86_64-linux-gnu/libsharpyuv.so.0 /out/lib/libsharpyuv.so.0 \
+ && cp /usr/bin/brotli /out/brotli \
+ && cp -L /lib/x86_64-linux-gnu/libbrotlienc.so.1 /out/lib/libbrotlienc.so.1 \
+ && cp -L /lib/x86_64-linux-gnu/libbrotlidec.so.1 /out/lib/libbrotlidec.so.1 \
+ && cp -L /lib/x86_64-linux-gnu/libbrotlicommon.so.1 /out/lib/libbrotlicommon.so.1
+
+# =============================================================================
 # Stage 2: 最终镜像
 # =============================================================================
 FROM gitlab/gitlab-ce:${GITLAB_CE_VERSION}
 
-LABEL gitlab.ce.version="19.3.6"
+LABEL gitlab.ce.version="19.7.0"
 
-# 安装 WebP 运行时库
-RUN apt-get update && apt-get install -y libwebp7 && rm -rf /var/lib/apt/lists/*
+# WebP 运行时库 (移动端图片优化). Container egress to Ubuntu mirrors is blocked,
+# so copy the bits from a same-base (Ubuntu 24.04) image instead of apt-get.
+COPY --from=tools /out/lib/libwebp.so.7 /lib/x86_64-linux-gnu/libwebp.so.7
+COPY --from=tools /out/lib/libsharpyuv.so.0 /lib/x86_64-linux-gnu/libsharpyuv.so.0
+
+# brotli CLI for build-time precompression (also copied; no apt egress).
+COPY --from=tools /out/brotli /usr/bin/brotli
+COPY --from=tools /out/lib/libbrotlienc.so.1 /lib/x86_64-linux-gnu/libbrotlienc.so.1
+COPY --from=tools /out/lib/libbrotlidec.so.1 /lib/x86_64-linux-gnu/libbrotlidec.so.1
+COPY --from=tools /out/lib/libbrotlicommon.so.1 /lib/x86_64-linux-gnu/libbrotlicommon.so.1
+RUN chmod +x /usr/bin/brotli && ldconfig
 
 # 删除 Go Workhorse 和 Nginx
 RUN rm -f /opt/gitlab/embedded/bin/gitlab-workhorse && \
@@ -109,3 +133,18 @@ COPY --from=builder /build/.env.example /assets/.env.example
 
 # 验证二进制可执行
 RUN /opt/gitlab/embedded/bin/gitlab-workhorse --version
+
+# --- Canary deltas previously layered via novpush5/novpush10 ---
+# GitLabSans / GitLabMono latin subset (smaller woff2). Hashed names are
+# identical in 19.3.10, so these cleanly replace the full fonts.
+COPY --from=builder /build/docker/fonts/GitLabMono-c4651f97024306103e08d14b21318828d5294a034e389b4ed69d25e792f4cc79.woff2 /opt/gitlab/embedded/service/gitlab-rails/public/assets/gitlab-mono/GitLabMono-c4651f97024306103e08d14b21318828d5294a034e389b4ed69d25e792f4cc79.woff2
+COPY --from=builder /build/docker/fonts/GitLabMono-Italic-06634eae381ae5f7a6295dc1dc60c9ebcd092d2567a8c08f64fc6c30f52a394a.woff2 /opt/gitlab/embedded/service/gitlab-rails/public/assets/gitlab-mono/GitLabMono-Italic-06634eae381ae5f7a6295dc1dc60c9ebcd092d2567a8c08f64fc6c30f52a394a.woff2
+COPY --from=builder /build/docker/fonts/GitLabSans-6a4fea6d8ee9ccfe3ff4bb41e786535757a4d4a700d9d8b1d13ca919c1ef99bc.woff2 /opt/gitlab/embedded/service/gitlab-rails/public/assets/gitlab-sans/GitLabSans-6a4fea6d8ee9ccfe3ff4bb41e786535757a4d4a700d9d8b1d13ca919c1ef99bc.woff2
+COPY --from=builder /build/docker/fonts/GitLabSans-Italic-bf9d64314a3857ff9d4e7ce30dc278c81603128a7a72dd8c6432db1df0f097e8.woff2 /opt/gitlab/embedded/service/gitlab-rails/public/assets/gitlab-sans/GitLabSans-Italic-bf9d64314a3857ff9d4e7ce30dc278c81603128a7a72dd8c6432db1df0f097e8.woff2
+
+# Precompress webpack/static assets with brotli q11 (build-time, zero runtime CPU).
+RUN set -e; \
+    cd /opt/gitlab/embedded/service/gitlab-rails/public/assets; \
+    find . -type f \( -name "*.js" -o -name "*.css" -o -name "*.svg" -o -name "*.json" -o -name "*.html" -o -name "*.txt" -o -name "*.xml" \) -print0 \
+      | xargs -0 -P 6 -I{} sh -c "brotli -q 11 -k -f \"{}\" 2>/dev/null || true"; \
+    echo "br count: $(find . -name '*.br' | wc -l)"

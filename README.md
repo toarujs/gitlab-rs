@@ -4,14 +4,16 @@ GitLab CE + Rust Workhorse 替换方案。用 Rust 重写的 HTTP 前端代理�
 
 ## 官方版本
 
-对应官方 GitLab CE **19.3.6**（Docker 基础镜像 `gitlab/gitlab-ce:19.3.6-ce.0`）。从官方 CE 切换到本镜像只改 compose 的 `image:`；每次升级以官方底包合并补丁与 SQL migration，并保留 Rust Workhorse 与 Rails overlay。
+对应官方 GitLab CE **19.7.0**（Docker 基础镜像 `gitlab/gitlab-ce:19.7.0-ce.0`）。从官方 CE 切换到本镜像只改 compose 的 `image:`；每次升级以官方底包合并补丁与 SQL migration，并保留 Rust Workhorse 与 Rails overlay。
 
 | 项 | 值 |
 |----|----|
-| 官方 CE | 19.3.6 |
-| 镜像 tag | `19.3.6-ce.0` |
-| 上次 rs 打包 | 2026-07-01 |
-| 本次对齐 | 2026-11-11 |
+| 官方 CE | 19.7.0 |
+| 镜像 tag | `19.7.0-ce.0` |
+| 上次 rs 打包 | 2026-12-29 |
+| 本次对齐 | 2026-12-30 |
+
+生产 9061 当前运行 19.6.3，金丝雀 9071 已对齐 19.7.0，遵循 `Hub ≤ 生产 ≤ 金丝雀` 分批推进。
 
 已关闭官方 Version Check / Usage Ping：实例不会请求 `version.gitlab.com`，也不会显示官方更新通知。
 
@@ -49,9 +51,11 @@ Internet / WAF
 /
 ├── src/                    # Rust workhorse 源码
 ├── docker/
+│   ├── Dockerfile.ce       # 手动构建（与 Dockerfile-server 相同）
 │   ├── Dockerfile-server   # 手动构建 —— 需预先 cargo build
 │   ├── Dockerfile-oneclick # 一键构建 —— git clone + cargo build 全自动
 │   ├── entrypoint-server.sh
+│   ├── fonts/              # 精简 latin woff2 子集
 │   └── gitlab-rails-overrides/
 ├── docker-compose.yaml     # 部署编排
 ├── .env.example            # 环境变量模板
@@ -95,6 +99,8 @@ cargo build --release
 cp target/release/gitlab-workhorse-rs docker/
 docker build -f docker/Dockerfile-server -t toarujs/gitlab-rs:latest docker/
 ```
+
+构建需要 `libwebp` 与 `brotli`。当构建环境无法访问发行版软件源时，Dockerfile 的 `tools` 阶段会从 `TOOLS_IMAGE`（默认 `toarujs/gitlab_rs_test:19.3.10-novpush12`，同为 Ubuntu 24.04 基座）复制这些文件；可传 `--build-arg TOOLS_IMAGE=<镜像>` 覆盖。
 
 ## 部署
 
@@ -156,7 +162,7 @@ DB_PASSWORD=<原 db_password>
 ROOT_PASSWORD=<任意，已有实例不会改 root 密码>
 ```
 
-镜像用本机已有的 `toarujs/gitlab-rs:19.3.6`（或先按上文构建）。yaml 里的 `image:` 与这个 tag 对齐。
+镜像用本机已有的 `toarujs/gitlab-rs:19.7.0`（或先按上文构建）。yaml 里的 `image:` 与这个 tag 对齐。
 
 ### 原地切换（推荐）
 
@@ -170,7 +176,7 @@ cp config/gitlab.rb config/gitlab.rb.ce.bak
 cp /path/to/gitlab-rs/docker-compose.yaml ./docker-compose.yaml
 
 # image tag 改成已构建的 rs 镜像
-# 例如：image: toarujs/gitlab-rs:19.3.6
+# 例如：image: toarujs/gitlab-rs:19.7.0
 
 docker compose up -d
 ```

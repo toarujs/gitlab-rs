@@ -8,8 +8,7 @@
 因此即使界面语言为简体中文也始终显示英文。修复采用运行时 prepend
 initializer，不替换上游源文件：
 
-- `docker/gitlab-rails-overrides-server/config/initializers/gitlab_rs_ci_i18n.rb`
-- `docker/gitlab-rails-overrides/config/initializers/gitlab_rs_ci_i18n.rb`（CE 副本）
+- `docker/gitlab-rails-overrides/config/initializers/gitlab_rs_ci_i18n.rb`
 - 翻译真源：`locale/zh_CN/ci_messages.po.fragment`（116 条）
 - 翻译真源：`locale/zh_CN/validation_messages.po.fragment`（校验文案）
 - 翻译真源：`locale/zh_CN/service_messages.po.fragment`（303 条）
