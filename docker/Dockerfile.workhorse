@@ -15,7 +15,9 @@ ARG GITLAB_CE_VERSION=19.7.0-ce.0
 FROM gitlab/gitlab-ce:${GITLAB_CE_VERSION} AS assets
 
 # --- Minimal runtime -------------------------------------------------------
-FROM debian:bookworm-slim AS runtime
+# Match the CE base glibc (Ubuntu 24.04 / glibc 2.39); binaries built on the
+# CE toolchain require GLIBC_2.38+ and fail on older Debian releases.
+FROM ubuntu:24.04 AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
