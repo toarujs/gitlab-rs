@@ -1,0 +1,139 @@
+# Standalone GitLab CE build: starts from ubuntu:24.04 and installs the
+# official gitlab-ce .deb directly from packages.gitlab.com, replicating the
+# setup steps of the official gitlab/gitlab-ce image. This removes the need
+# for Docker Hub's gitlab/gitlab-ce base image while keeping the same filesystem
+# layout, users, sshd service and cookbook patches.
+
+ARG GITLAB_CE_VERSION=19.7.0-ce.0
+ARG GITLAB_DEB_URL=https://packages.gitlab.com/gitlab/gitlab-ce/ubuntu/pool/noble/main/g/gitlab-ce/gitlab-ce_19.7.0-ce.0_amd64.deb
+
+FROM ubuntu:24.04
+
+ARG GITLAB_CE_VERSION
+ARG GITLAB_DEB_URL
+
+LABEL gitlab.ce.version="19.7.0" \
+      org.opencontainers.image.base.name="docker.io/ubuntu:24.04" \
+      org.opencontainers.image.title="GitLab CE Standalone" \
+      org.opencontainers.image.source="https://gitlab.com/gitlab-org/omnibus-gitlab"
+
+ENV LANG=C.UTF-8 \
+    EDITOR=/bin/vi \
+    GITLAB_ALLOW_SHA1_RSA=false \
+    TERM=xterm \
+    PATH=/opt/gitlab/embedded/bin:/opt/gitlab/bin:/assets:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# --- Official CE base layer (mirrors gitlab/gitlab-ce Dockerfile) ---
+RUN rm -rf /etc/update-motd.d /etc/motd /etc/motd.dynamic \
+ && ln -fs /dev/null /run/motd.dynamic
+
+COPY ce-assets/locale.gen /etc/locale.gen
+
+RUN apt-get update -q \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+      busybox \
+      ca-certificates \
+      locales \
+      openssh-server \
+      tzdata \
+      tzdata-legacy \
+      wget \
+      perl \
+      libperl5.38t64 \
+      libatomic1 \
+      brotli \
+      libwebp7 \
+      libsharpyuv0 \
+ && locale-gen \
+ && cp -a /usr/lib/locale/locale-archive /tmp/locale-archive \
+ && DEBIAN_FRONTEND=noninteractive apt-get purge -yq locales \
+ && mv /tmp/locale-archive /usr/lib/locale/locale-archive \
+ && rm -rf /var/lib/apt/lists/* \
+ && busybox --install \
+ && printf '#!/bin/sh\n/bin/vi "$@"\n' > /usr/local/bin/busybox-editor \
+ && chmod +x /usr/local/bin/busybox-editor \
+ && update-alternatives --install /usr/bin/editor editor /usr/local/bin/busybox-editor 1
+
+# --- Official docker assets + deb installation (mirrors /assets/setup) ---
+COPY ce-assets/ /assets/
+RUN printf 'RELEASE_PACKAGE=gitlab-ce\nRELEASE_VERSION=%s\n' "${GITLAB_CE_VERSION}" > /RELEASE \
+ && chmod -R og-w /assets /RELEASE \
+ && DOWNLOAD_URL_amd64="${GITLAB_DEB_URL}" TARGETARCH=amd64 /assets/setup \
+ && rm -rf /var/lib/apt/lists/* /tmp/gitlab.deb
+
+# --- gitlab-rs: replace Go Workhorse / nginx with Rust workhorse ---
+RUN rm -f /opt/gitlab/embedded/bin/gitlab-workhorse && \
+    rm -f /opt/gitlab/embedded/sbin/nginx && rm -rf /opt/gitlab/embedded/nginx
+
+COPY gitlab-workhorse-rs /opt/gitlab/embedded/bin/gitlab-workhorse
+
+COPY entrypoint-server.sh /assets/init-container
+
+# GitLab Rails overrides (keep official 19.7.0 as base + custom patches)
+COPY gitlab-rails-overrides/app/models/concerns/avatarable.rb \
+     /opt/gitlab/embedded/service/gitlab-rails/app/models/concerns/avatarable.rb
+COPY gitlab-rails-overrides/app/views/shared/_choose_avatar_button.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/shared/_choose_avatar_button.html.haml
+COPY gitlab-rails-overrides/app/views/user_settings/profiles/show.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/user_settings/profiles/show.html.haml
+COPY gitlab-rails-overrides/locale/zh_CN/gitlab.po \
+     /opt/gitlab/embedded/service/gitlab-rails/locale/zh_CN/gitlab.po
+COPY gitlab-rails-overrides/config/initializers/disable_official_version_check.rb \
+     /opt/gitlab/embedded/service/gitlab-rails/config/initializers/disable_official_version_check.rb
+COPY gitlab-rails-overrides/config/initializers/gitlab_rs_cve_guards.rb \
+     /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_cve_guards.rb
+COPY gitlab-rails-overrides/config/initializers/gitlab_rs_ci_i18n.rb \
+     /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_ci_i18n.rb
+COPY gitlab-rails-overrides/config/initializers/gitlab_rs_compress_history.rb \
+     /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_compress_history.rb
+COPY gitlab-rails-overrides/config/initializers/gitlab_rs_invite_links.rb \
+     /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_invite_links.rb
+COPY gitlab-rails-overrides/config/initializers/gitlab_rs_version_panel.rb \
+     /opt/gitlab/embedded/service/gitlab-rails/config/initializers/gitlab_rs_version_panel.rb
+COPY gitlab-rails-overrides/app/views/projects/_tree_content.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/projects/_tree_content.html.haml
+COPY gitlab-rails-overrides/app/views/projects/_repository_app.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/projects/_repository_app.html.haml
+COPY gitlab-rails-overrides/app/views/projects/_compress_history_mount.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/projects/_compress_history_mount.html.haml
+COPY gitlab-rails-overrides/app/views/projects/blob/_blob.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/projects/blob/_blob.html.haml
+COPY gitlab-rails-overrides/public/gitlab-rs-compress-history.js \
+     /opt/gitlab/embedded/service/gitlab-rails/public/gitlab-rs-compress-history.js
+COPY gitlab-rails-overrides/app/views/admin/users/_form.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/admin/users/_form.html.haml
+COPY gitlab-rails-overrides/app/views/admin/application_settings/_signup.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/admin/application_settings/_signup.html.haml
+COPY gitlab-rails-overrides/app/views/gitlab_rs/invite_links/show.html.haml \
+     /opt/gitlab/embedded/service/gitlab-rails/app/views/gitlab_rs/invite_links/show.html.haml
+COPY gitlab-rails-overrides/public/gitlab-rs-invite-link.js \
+     /opt/gitlab/embedded/service/gitlab-rails/public/gitlab-rs-invite-link.js
+COPY gitlab-rails-overrides/public/gitlab-rs-version-panel.js \
+     /opt/gitlab/embedded/service/gitlab-rails/public/gitlab-rs-version-panel.js
+
+RUN chmod +x /opt/gitlab/embedded/bin/gitlab-workhorse && chmod +x /assets/init-container
+
+RUN echo 'gitlab_rails["lfs_enabled"] = true' >> /opt/gitlab/etc/gitlab.rb.template
+RUN echo 'gitlab_rails["version_check_enabled"] = false' >> /opt/gitlab/etc/gitlab.rb.template
+RUN echo 'gitlab_rails["usage_ping_enabled"] = false' >> /opt/gitlab/etc/gitlab.rb.template
+RUN echo 'gitlab_rails["internal_api_url"] = "http://127.0.0.1:80"' >> /opt/gitlab/etc/gitlab.rb.template
+
+RUN /opt/gitlab/embedded/bin/gitlab-workhorse --version
+
+# --- Canary deltas previously layered via novpush5/novpush10 ---
+COPY fonts/GitLabMono-c4651f97024306103e08d14b21318828d5294a034e389b4ed69d25e792f4cc79.woff2 /opt/gitlab/embedded/service/gitlab-rails/public/assets/gitlab-mono/GitLabMono-c4651f97024306103e08d14b21318828d5294a034e389b4ed69d25e792f4cc79.woff2
+COPY fonts/GitLabMono-Italic-06634eae381ae5f7a6295dc1dc60c9ebcd092d2567a8c08f64fc6c30f52a394a.woff2 /opt/gitlab/embedded/service/gitlab-rails/public/assets/gitlab-mono/GitLabMono-Italic-06634eae381ae5f7a6295dc1dc60c9ebcd092d2567a8c08f64fc6c30f52a394a.woff2
+COPY fonts/GitLabSans-6a4fea6d8ee9ccfe3ff4bb41e786535757a4d4a700d9d8b1d13ca919c1ef99bc.woff2 /opt/gitlab/embedded/service/gitlab-rails/public/assets/gitlab-sans/GitLabSans-6a4fea6d8ee9ccfe3ff4bb41e786535757a4d4a700d9d8b1d13ca919c1ef99bc.woff2
+COPY fonts/GitLabSans-Italic-bf9d64314a3857ff9d4e7ce30dc278c81603128a7a72dd8c6432db1df0f097e8.woff2 /opt/gitlab/embedded/service/gitlab-rails/public/assets/gitlab-sans/GitLabSans-Italic-bf9d64314a3857ff9d4e7ce30dc278c81603128a7a72dd8c6432db1df0f097e8.woff2
+
+# Precompress webpack/static assets with brotli q11 (build-time, zero runtime CPU).
+RUN set -e; \
+    cd /opt/gitlab/embedded/service/gitlab-rails/public/assets; \
+    find . -type f \( -name "*.js" -o -name "*.css" -o -name "*.svg" -o -name "*.json" -o -name "*.html" -o -name "*.txt" -o -name "*.xml" \) -print0 \
+      | xargs -0 -P 6 -I{} sh -c "brotli -q 11 -k -f \"{}\" 2>/dev/null || true"; \
+    echo "br count: $(find . -name '*.br' | wc -l)"
+
+EXPOSE 22 443 80
+VOLUME ["/etc/gitlab", "/var/log/gitlab", "/var/opt/gitlab"]
+HEALTHCHECK --interval=60s --timeout=30s --retries=5 CMD /opt/gitlab/bin/gitlab-healthcheck --fail --max-time 10
+CMD ["/assets/init-container"]

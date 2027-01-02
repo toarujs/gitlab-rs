@@ -54,6 +54,8 @@ Internet / WAF
 │   ├── Dockerfile.ce       # 手动构建（与 Dockerfile-server 相同）
 │   ├── Dockerfile-server   # 手动构建 —— 需预先 cargo build
 │   ├── Dockerfile-oneclick # 一键构建 —— git clone + cargo build 全自动
+│   ├── Dockerfile.ce-standalone # 独立构建 —— ubuntu:24.04 + 官方 deb，不依赖 gitlab/gitlab-ce
+│   ├── ce-assets/          # 官方 CE 镜像的 /assets 与 locale.gen
 │   ├── entrypoint-server.sh
 │   ├── fonts/              # 精简 latin woff2 子集
 │   └── gitlab-rails-overrides/
@@ -101,6 +103,21 @@ docker build -f docker/Dockerfile-server -t toarujs/gitlab-rs:latest docker/
 ```
 
 构建需要 `libwebp` 与 `brotli`。当构建环境无法访问发行版软件源时，Dockerfile 的 `tools` 阶段会从 `TOOLS_IMAGE`（默认 `toarujs/gitlab_rs_test:19.3.10-novpush12`，同为 Ubuntu 24.04 基座）复制这些文件；可传 `--build-arg TOOLS_IMAGE=<镜像>` 覆盖。
+
+### 独立构建（不依赖 gitlab/gitlab-ce 镜像）
+
+`Dockerfile.ce-standalone` 从 `ubuntu:24.04` 起步，直接下载官方 `gitlab-ce_19.7.0-ce.0_amd64.deb` 安装，并按官方镜像 `/assets/setup` 复刻用户、sshd 服务、cookbook 补丁与 `/RELEASE`，最终文件系统与官方镜像一致，无需拉取 `gitlab/gitlab-ce`：
+
+```bash
+cargo build --release
+cp target/release/gitlab-workhorse-rs docker/
+# 构建上下文为 docker/，包含 Dockerfile.ce-standalone、ce-assets/、fonts/、gitlab-rails-overrides/、entrypoint-server.sh
+docker build -f docker/Dockerfile.ce-standalone -t toarujs/gitlab-rs:latest docker/
+```
+
+`ce-assets/` 存放官方 CE 镜像的 `/assets`（`setup`、`download-package`、`gitlab.rb`、`sshd_config`、`update-permissions`）与 `locale.gen`。构建时容器需要能访问 `archive.ubuntu.com` 与 `packages.gitlab.com`；可通过 `--build-arg GITLAB_DEB_URL=<url>` 指定其他版本 deb。已验证构建产物与 `gitlab/gitlab-ce` 基础的金丝雀镜像在关键文件哈希、`br count: 2774`、`RELEASE_VERSION` 上一致，且运行时登录页 200、健康检查通过。
+
+`Dockerfile.workhorse` 的 `assets` 阶段目前仍以 `gitlab/gitlab-ce` 作为静态资源来源；若需完全脱离该镜像，可从独立构建的最终镜像复制 `/opt/gitlab/embedded/service/gitlab-rails/public`。
 
 ## 部署
 

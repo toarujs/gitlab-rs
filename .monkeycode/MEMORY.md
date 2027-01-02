@@ -47,6 +47,7 @@
   - 19.7.0 novpush23 repack 二进制 md5 `2014296c802974bb720139bacb56278c`（47003400B，`GITLAB_RS_GIT_SHA=5c87820...`）
   - 构建时容器访问 Ubuntu 源被拒，`Dockerfile` 用 `TOOLS_IMAGE`（默认 `toarujs/gitlab_rs_test:19.3.10-novpush12`）`cp -L` 取 `libwebp.so.7`/`libsharpyuv.so.0`/`brotli`/`libbrotli*`；如该 tag 丢失，先 `docker tag toarujs/gitlab_rs_test:19.7.0-novpush22 toarujs/gitlab_rs_test:19.3.10-novpush12`
   - **overlay COPY 缺口教训**：每个新增/改动 Rails 覆盖层文件必须在 `Dockerfile.ce`/`-server`/`-oneclick` 与 ov 构建 Dockerfile 显式 COPY；曾因缺 `_signup`/`_repository_app` 导致镜像内仍是官方原版
+  - CE 独立构建（不依赖 `gitlab/gitlab-ce`）：`docker/Dockerfile.ce-standalone` 从 `ubuntu:24.04` 安装 apt 依赖后下载 `packages.gitlab.com` 的 `gitlab-ce_19.7.0-ce.0_amd64.deb`，复用 `docker/ce-assets/`（官方 `/assets` 与 `locale.gen`）执行 setup；已验证与金丝雀 novpush23 关键文件哈希一致、`br count: 2774`、登录页 200；远程实测 `docker build -f Dockerfile.ce-standalone` 可行，需构建机可访问 Ubuntu 源与 packages.gitlab.com
   - 回退统一：compose 钉旧 tag 后 `up -d --no-deps --force-recreate web`；生产还要重建 `ci-tls`、重启 runner
   - 构建目录备份命名 `docker-compose.yaml.bak-pre-<tag>-<ts>`；库备份 `/dockerbuild/gitlab-rs/backups/pre-<ver>-<ts>.dump`
 
