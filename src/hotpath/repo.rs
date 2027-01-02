@@ -5,7 +5,6 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     response::{IntoResponse, Response},
 };
-use chrono::{FixedOffset, TimeZone, Utc};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
@@ -1875,14 +1874,18 @@ pub fn format_commit_time(date: Option<&prost_types::Timestamp>, timezone: &[u8]
     let Some(date) = date else {
         return String::new();
     };
-    let Some(utc) = chrono::DateTime::<Utc>::from_timestamp(date.seconds, date.nanos.max(0) as u32) else {
+    let Ok(utc) = time::OffsetDateTime::from_unix_timestamp(date.seconds) else {
         return String::new();
     };
+    let utc = utc
+        .replace_nanosecond(date.nanos.max(0) as u32)
+        .unwrap_or(utc);
     let offset = parse_tz_offset(timezone);
-    offset
-        .from_utc_datetime(&utc.naive_utc())
-        .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
-        .to_string()
+    let local = utc.to_offset(offset);
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3][offset_hour sign:mandatory]:[offset_minute]"
+    );
+    local.format(&fmt).unwrap_or_default()
 }
 
 fn format_iso8601_utc_z(timestamp: String) -> String {
@@ -1892,11 +1895,11 @@ fn format_iso8601_utc_z(timestamp: String) -> String {
     }
 }
 
-fn parse_tz_offset(timezone: &[u8]) -> FixedOffset {
+fn parse_tz_offset(timezone: &[u8]) -> time::UtcOffset {
     let text = utf8_lossy(timezone);
     let text = text.trim();
     if text.is_empty() || text == "Z" || text == "UTC" {
-        return FixedOffset::east_opt(0).unwrap_or(FixedOffset::east_opt(0).unwrap());
+        return time::UtcOffset::UTC;
     }
     let sign = if text.starts_with('-') { -1 } else { 1 };
     let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -1910,7 +1913,7 @@ fn parse_tz_offset(timezone: &[u8]) -> FixedOffset {
     } else {
         (0, 0)
     };
-    FixedOffset::east_opt(sign * (hh * 3600 + mm * 60)).unwrap_or(FixedOffset::east_opt(0).unwrap())
+    time::UtcOffset::from_whole_seconds(sign * (hh * 3600 + mm * 60)).unwrap_or(time::UtcOffset::UTC)
 }
 
 pub fn commit_web_url(web_base: &str, full_path: &str, id: &str) -> String {
@@ -1932,20 +1935,20 @@ fn branch_web_url(web_base: &str, full_path: &str, name: &str) -> String {
 }
 
 fn parse_iso_timestamp(value: &str) -> Result<prost_types::Timestamp, String> {
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(value) {
+    if let Ok(parsed) = time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339) {
         return Ok(prost_types::Timestamp {
-            seconds: parsed.timestamp(),
-            nanos: parsed.timestamp_subsec_nanos() as i32,
+            seconds: parsed.unix_timestamp(),
+            nanos: parsed.nanosecond() as i32,
         });
     }
-    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .map_err(|_| format!("invalid timestamp: {value}"))?;
-    let naive = date
-        .and_hms_opt(0, 0, 0)
-        .ok_or_else(|| format!("invalid timestamp: {value}"))?;
-    let parsed = Utc.from_utc_datetime(&naive);
+    let date = time::Date::parse(
+        value,
+        &time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .map_err(|_| format!("invalid timestamp: {value}"))?;
+    let midnight = date.midnight().assume_utc();
     Ok(prost_types::Timestamp {
-        seconds: parsed.timestamp(),
+        seconds: midnight.unix_timestamp(),
         nanos: 0,
     })
 }

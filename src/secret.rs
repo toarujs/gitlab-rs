@@ -3,7 +3,6 @@ use axum::{
     http::{HeaderMap, HeaderValue},
 };
 use base64::Engine;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 const JWT_ISSUER: &str = "gitlab-workhorse";
@@ -19,11 +18,11 @@ pub struct DefaultClaims {
 
 impl DefaultClaims {
     pub fn new(ttl_seconds: i64) -> Self {
-        let now = Utc::now();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         Self {
             iss: JWT_ISSUER.to_string(),
-            iat: now.timestamp(),
-            exp: (now + chrono::Duration::seconds(ttl_seconds)).timestamp(),
+            iat: now,
+            exp: now + ttl_seconds,
             jti: uuid::Uuid::new_v4().to_string(),
         }
     }
@@ -115,7 +114,7 @@ impl Secret {
         &self,
         upload: &serde_json::Value,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let now = Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let payload = serde_json::json!({
             "iss": JWT_ISSUER,
             "iat": now,
@@ -133,7 +132,7 @@ impl Secret {
         for name in rewritten_fields {
             fields.insert(name.clone(), serde_json::Value::String(name.clone()));
         }
-        let now = Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let payload = serde_json::json!({
             "iss": JWT_ISSUER,
             "iat": now,
@@ -170,7 +169,7 @@ impl Secret {
         let claims: DefaultClaims = serde_json::from_slice(&payload_bytes)
             .map_err(|e| format!("Invalid claims: {}", e))?;
 
-        if claims.exp < Utc::now().timestamp() {
+        if claims.exp < time::OffsetDateTime::now_utc().unix_timestamp() {
             return Err("Token expired".to_string());
         }
 

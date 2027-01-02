@@ -687,15 +687,19 @@ fn pg_time(row: &tokio_postgres::Row, idx: usize) -> Option<SystemTime> {
 }
 
 fn format_ymd(ts: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(ts)
-        .format("%Y_%m_%d")
-        .to_string()
+    let fmt = time::macros::format_description!("[year]_[month]_[day]");
+    time::OffsetDateTime::from(ts)
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .unwrap_or_default()
 }
 
 fn format_ym(ts: SystemTime) -> String {
-    chrono::DateTime::<chrono::Utc>::from(ts)
-        .format("%Y_%m")
-        .to_string()
+    let fmt = time::macros::format_description!("[year]_[month]");
+    time::OffsetDateTime::from(ts)
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .unwrap_or_default()
 }
 
 fn safe_filename(name: &str) -> &str {

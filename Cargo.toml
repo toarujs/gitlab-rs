@@ -24,8 +24,8 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 
 # TLS / HTTP2
 tokio-rustls = "0.26"
-rustls-pemfile = "2"
 rustls = "0.23"
+rustls-pki-types = { version = "1", features = ["std"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
@@ -37,7 +37,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 # Git implementation
-gix = { version = "0.66", features = ["max-performance"] }
+gix = { version = "0.92", features = ["max-performance"] }
 
 # Error handling
 anyhow = "1"
@@ -48,7 +48,7 @@ config = "0.14"
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde", "macros"] }
 bytes = "1"
 futures = "0.3"
 tokio-util = { version = "0.7", features = ["full"] }
@@ -63,7 +63,7 @@ rand = "0.8"
 
 # Compression
 flate2 = "1"
-brotli = "6"
+brotli = "9"
 
 # Regex
 regex = "1"
@@ -79,7 +79,7 @@ tokio-tungstenite = "0.24"
 futures-util = "0.3"
 
 # Metrics
-prometheus = "0.13"
+prometheus = { version = "0.14", default-features = false }
 
 # CLI
 clap = { version = "4", features = ["derive"] }

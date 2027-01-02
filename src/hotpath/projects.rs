@@ -869,10 +869,17 @@ fn pg_time(row: &tokio_postgres::Row, idx: usize) -> Option<String> {
     } else {
         row.try_get::<_, Option<SystemTime>>(idx).ok().flatten()
     }?;
-    Some(
-        chrono::DateTime::<chrono::Utc>::from(ts)
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-    )
+    Some(format_rfc3339_millis(ts))
+}
+
+fn format_rfc3339_millis(ts: SystemTime) -> String {
+    let fmt = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+    );
+    time::OffsetDateTime::from(ts)
+        .to_offset(time::UtcOffset::UTC)
+        .format(&fmt)
+        .unwrap_or_default()
 }
 
 fn parse_flag(value: &str, name: &str) -> Result<bool, String> {

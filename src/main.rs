@@ -1143,20 +1143,22 @@ async fn serve_with_tls(
     tls_config: &config::TlsConfig,
 ) -> anyhow::Result<()> {
     use rustls::ServerConfig;
+    use rustls::pki_types::pem::PemObject;
     use std::sync::Arc;
     use tokio_rustls::TlsAcceptor;
 
     let cert_file = std::fs::File::open(&tls_config.certificate)
         .map_err(|e| anyhow::anyhow!("Failed to open certificate file: {}", e))?;
-    let mut cert_reader = std::io::BufReader::new(cert_file);
+    let cert_reader = std::io::BufReader::new(cert_file);
     let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut cert_reader).collect::<Result<Vec<_>, _>>()?;
+        rustls::pki_types::CertificateDer::pem_reader_iter(cert_reader)
+            .collect::<Result<Vec<_>, _>>()?;
 
     let key_file = std::fs::File::open(&tls_config.key)
         .map_err(|e| anyhow::anyhow!("Failed to open key file: {}", e))?;
-    let mut key_reader = std::io::BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)?
-        .ok_or_else(|| anyhow::anyhow!("No private key found in key file"))?;
+    let key_reader = std::io::BufReader::new(key_file);
+    let key = rustls::pki_types::PrivateKeyDer::from_pem_reader(key_reader)
+        .map_err(|e| anyhow::anyhow!("No private key found in key file: {}", e))?;
 
     let mut server_config = ServerConfig::builder()
         .with_no_client_auth()

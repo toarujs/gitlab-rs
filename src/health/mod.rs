@@ -18,7 +18,7 @@ pub struct HealthState {
 pub struct HealthResponse {
     pub status: HealthStatus,
     pub checks: Vec<HealthCheck>,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: time::OffsetDateTime,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -93,7 +93,7 @@ pub async fn readiness_probe(
             },
             duration_ms: 0,
         }],
-        timestamp: chrono::Utc::now(),
+        timestamp: time::OffsetDateTime::now_utc(),
     };
 
     if is_ready {
@@ -130,7 +130,7 @@ pub async fn liveness_probe(
             },
             duration_ms: 0,
         }],
-        timestamp: chrono::Utc::now(),
+        timestamp: time::OffsetDateTime::now_utc(),
     };
 
     if is_alive {
